@@ -1,5 +1,6 @@
 //! Solana syscall utilities for disassembly and analysis.
 
+use solana_sbpf::ebpf;
 use solana_sbpf::{
     declare_builtin_function, error::EbpfError, memory_region::MemoryMapping,
     program::BuiltinProgram,
@@ -152,6 +153,13 @@ pub(crate) fn get_syscall_signature(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(syscall_name, _)| *syscall_name == name)
         .map(|(_, sig)| *sig)
+}
+
+pub(crate) fn resolve_syscall_name(hash: u32) -> Option<&'static str> {
+    SYSCALL_NAMES
+        .iter()
+        .copied()
+        .find(|name| ebpf::hash_symbol_name(name.as_bytes()) == hash)
 }
 
 #[cfg(test)]

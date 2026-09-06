@@ -12,6 +12,7 @@
 //! The main entry point is [`analyze_program`], which drives the analysis based on the selected output mode.
 
 pub mod cfg;
+pub mod decompiler;
 pub mod disass;
 pub mod immediate_tracker;
 pub mod rusteq;
@@ -26,7 +27,7 @@ use solana_sbpf::{
     ebpf::MM_RODATA_START, elf::Executable, program::BuiltinProgram, static_analysis::Analysis,
     vm::Config,
 };
-use std::{fs::File, io::Read as _, path::Path, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 use test_utils::TestContextObject;
 use utils::RegisterTracker;
 
@@ -38,6 +39,10 @@ pub enum OutputFile {
     Disassembly,
     ImmediateDataTable,
     Cfg,
+    Decompiled,
+    SemanticIr,
+    LowIr,
+    Functions,
 }
 
 /// Returns the default filename associated with each type of output file.
@@ -47,6 +52,10 @@ impl OutputFile {
             OutputFile::Disassembly => "disassembly.out",
             OutputFile::ImmediateDataTable => "immediate_data_table.out",
             OutputFile::Cfg => "cfg.dot",
+            OutputFile::Decompiled => "decompiled.txt",
+            OutputFile::SemanticIr => "semantic_ir.json",
+            OutputFile::LowIr => "low_ir.json",
+            OutputFile::Functions => "functions.json",
         }
     }
 }
@@ -99,35 +108,14 @@ pub fn analyze_program(
     reduced: bool,
     only_entrypoint: bool,
 ) -> Result<()> {
-    // Mocking a loader & create an executable
-    let mut loader = BuiltinProgram::new_loader(Config {
-        enable_symbol_and_section_labels: labeling,
-        ..Config::default()
-    });
-
-    // Register all Solana syscalls so the disassembler can resolve their names
-    syscalls::register_solana_syscalls(&mut loader)
-        .map_err(|e| anyhow::anyhow!("Failed to register syscalls: {:?}", e))?;
-
-    let loader = Arc::new(loader);
-    let mut file = File::open(Path::new(&target_bytecode)).unwrap();
-    let mut elf = Vec::new();
-    file.read_to_end(&mut elf).unwrap();
-    let program = elf.clone();
-    let executable = match Executable::<TestContextObject>::from_elf(&elf, loader) {
-        Ok(executable) => executable,
-        Err(err) => {
-            error!("Executable constructor failed: {:?}", err);
-            if labeling {
-                debug!("Hint: Try disabling '--labeling' if your binary is not stripped properly (e.g., contains unexpected symbols).");
-            }
-            return Err(anyhow::anyhow!("Failed to construct executable: {:?}", err));
-        }
-    };
+    let executable = load_executable(Path::new(&target_bytecode), labeling)?;
+    let program = fs::read(&target_bytecode)
+        .map_err(|error| anyhow::anyhow!("Failed to read bytecode: {error}"))?;
 
     let spinner = helpers::spinner::get_new_spinner(String::from("Performing binary analysis..."));
     // Perform analysis on the executable (e.g., necessary for disassembly, control flow graph, etc..).
-    let mut analysis = Analysis::from_executable(&executable).unwrap();
+    let mut analysis = Analysis::from_executable(&executable)
+        .map_err(|error| anyhow::anyhow!("Failed to analyze executable: {error:?}"))?;
     // Extract sbpf_version from the executable to use where needed
     let sbpf_version = executable.get_sbpf_version();
     spinner.finish_using_style();
@@ -141,14 +129,14 @@ pub fn analyze_program(
 
     match mode {
         ReverseOutputMode::Disassembly(path) => {
-            let _ = disassemble_wrapper(
+            disassemble_wrapper(
                 &program,
                 &mut analysis,
                 imm_tracker_wrapped,
                 reg_tracker_wrapped,
                 sbpf_version,
                 &path,
-            );
+            )?;
         }
         ReverseOutputMode::ControlFlowGraph(path) => {
             export_cfg_to_dot(
@@ -162,14 +150,14 @@ pub fn analyze_program(
             )?;
         }
         ReverseOutputMode::DisassemblyAndCFG(path) => {
-            let _ = disassemble_wrapper(
+            disassemble_wrapper(
                 &program,
                 &mut analysis,
                 imm_tracker_wrapped,
                 reg_tracker_wrapped,
                 sbpf_version,
                 &path,
-            );
+            )?;
             // shadowing old one ref
             let mut reg_tracker = RegisterTracker::new();
             let reg_tracker_wrapped = Some(&mut reg_tracker);
@@ -185,6 +173,39 @@ pub fn analyze_program(
         }
     }
     Ok(())
+}
+
+pub(crate) fn load_executable(
+    target_bytecode: &Path,
+    labeling: bool,
+) -> Result<Executable<TestContextObject>> {
+    // Mocking a loader & create an executable
+    let mut loader = BuiltinProgram::new_loader(Config {
+        enable_symbol_and_section_labels: labeling,
+        ..Config::default()
+    });
+
+    // Register all Solana syscalls so the disassembler can resolve their names
+    syscalls::register_solana_syscalls(&mut loader)
+        .map_err(|e| anyhow::anyhow!("Failed to register syscalls: {:?}", e))?;
+
+    let loader = Arc::new(loader);
+    let elf = fs::read(target_bytecode).map_err(|error| {
+        anyhow::anyhow!(
+            "Failed to read bytecode '{}': {error}",
+            target_bytecode.display()
+        )
+    })?;
+    match Executable::<TestContextObject>::from_elf(&elf, loader) {
+        Ok(executable) => Ok(executable),
+        Err(err) => {
+            error!("Executable constructor failed: {:?}", err);
+            if labeling {
+                debug!("Hint: Try disabling '--labeling' if your binary is not stripped properly (e.g., contains unexpected symbols).");
+            }
+            Err(anyhow::anyhow!("Failed to construct executable: {:?}", err))
+        }
+    }
 }
 
 /// Integration tests for the `analyze_program` function using real bytecode inputs.

@@ -12,8 +12,9 @@
 
 pub mod ast_utils_command;
 pub mod build_command;
+pub mod decompile_command;
 pub mod dotting_command;
 pub mod fetcher_command;
+pub mod recap_command;
 pub mod reverse_command;
 pub mod sast_command;
-pub mod recap_command;

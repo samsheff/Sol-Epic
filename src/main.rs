@@ -72,6 +72,17 @@ pub enum Commands {
         #[clap(long = "only-entrypoint", action)]
         only_entrypoint: bool,
     },
+    /// Lift a compiled Solana sBPF ELF into semantic IR and readable pseudocode.
+    Decompile {
+        #[clap(long = "out-dir")]
+        out_dir: String,
+
+        #[clap(long = "bytecodes-file")]
+        bytecodes_file: String,
+
+        #[clap(long = "labeling", action)]
+        labeling: bool,
+    },
     // example: cargo run -- dotting -c functions.json -f cfg.dot -r cfg_reduced.dot
     Dotting {
         #[clap(

@@ -39,6 +39,9 @@ impl AppState {
                 *reduced,
                 *only_entrypoint,
             ),
+            cmd @ Commands::Decompile { .. } => self.run_decompile(
+                &commands::decompile_command::DecompileCmd::new_from_clap(cmd),
+            ),
             Commands::Dotting {
                 config,
                 reduced_dot_path,
@@ -58,15 +61,18 @@ impl AppState {
             }
             cmd @ Commands::Recap { .. } => {
                 self.run_recap(&commands::recap_command::RecapCmd::new_from_clap(cmd))
-            },
+            }
             cmd @ Commands::Build { .. } => {
                 self.build_project(&commands::build_command::BuildCmd::new_from_clap(cmd))
             }
             cmd @ Commands::Sast { .. } => {
                 self.run_sast(&commands::sast_command::SastCmd::new_from_clap(cmd))
-            },
-            cmd@ Commands::AstUtils { .. } => {
-                self.run_ast_utils(&commands::ast_utils_command::AstUtilsCmd::new_from_clap(cmd)).await;
+            }
+            cmd @ Commands::AstUtils { .. } => {
+                self.run_ast_utils(&commands::ast_utils_command::AstUtilsCmd::new_from_clap(
+                    cmd,
+                ))
+                .await;
             }
             _ => info!("No command selected"),
         }
@@ -143,6 +149,13 @@ impl AppState {
         }
     }
 
+    fn run_decompile(&mut self, cmd: &commands::decompile_command::DecompileCmd) {
+        match commands::decompile_command::run(cmd) {
+            Ok(_) => info!("Semantic decompilation completed."),
+            Err(error) => error!("Semantic decompilation failed: {}", error),
+        }
+    }
+
     /// Executes the dotting process to enrich a reduced `.dot` control flow graph file.
     ///
     /// This function reads a list of target function clusters from a JSON config,
@@ -205,7 +218,7 @@ impl AppState {
             Err(e) => error!("Fetcher failed: {}", e),
         }
     }
-    
+
     async fn run_ast_utils(&mut self, cmd: &commands::ast_utils_command::AstUtilsCmd) {
         match commands::ast_utils_command::run(cmd) {
             Ok(_) => info!("AST utils completed."),
@@ -213,13 +226,8 @@ impl AppState {
         }
     }
 
-    fn run_recap(
-        &mut self,
-        cmd: &commands::recap_command::RecapCmd,
-    ) {
-        match commands::recap_command::run(
-            cmd
-        ) {
+    fn run_recap(&mut self, cmd: &commands::recap_command::RecapCmd) {
+        match commands::recap_command::run(cmd) {
             Ok(_) => info!("Recap completed."),
             Err(e) => error!("An error occurred during recap: {}", e),
         }
