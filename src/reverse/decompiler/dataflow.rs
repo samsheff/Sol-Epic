@@ -1,7 +1,7 @@
 use super::low_ir::{
     BinaryOperator, CallTarget, DefinitionUse, Expression, InstructionAddress, LowBasicBlock,
     LowFunction, LowOperation, LowProgram, MemoryWidth, PhiNode, PhiSource, Register,
-    ValueLocation,
+    UnaryOperator, ValueLocation,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,13 +19,14 @@ struct StackValue {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct State {
+    sign_extend_alu32: bool,
     registers: Vec<TrackedValue>,
     stack: BTreeMap<i64, StackValue>,
     memory_definitions: Vec<InstructionAddress>,
 }
 
 impl State {
-    fn function_entry() -> Self {
+    fn function_entry(sign_extend_alu32: bool) -> Self {
         let mut registers = (0..=10)
             .map(|register| TrackedValue {
                 expression: Expression::register(register),
@@ -34,6 +35,7 @@ impl State {
             .collect::<Vec<_>>();
         registers[10].expression = Expression::StackAddress { offset: 0 };
         Self {
+            sign_extend_alu32,
             registers,
             stack: BTreeMap::new(),
             memory_definitions: Vec::new(),
@@ -57,6 +59,13 @@ impl State {
         address: InstructionAddress,
     ) {
         if let Some(value) = self.registers.get_mut(register.0 as usize) {
+            // Repeated self-adds and long unrolled handlers otherwise grow expression
+            // trees exponentially or exceed JSON readers' recursion limits.
+            let expression = if within_budget(&expression, 24, &mut 96) {
+                expression
+            } else {
+                Expression::Definition { address, register }
+            };
             *value = TrackedValue {
                 expression,
                 definitions: vec![address],
@@ -64,52 +73,97 @@ impl State {
         }
     }
 
+    fn invalidate_stack(&mut self, offset: i64, width: MemoryWidth) {
+        let end = offset.saturating_add(i64::from(width.bytes()));
+        self.stack.retain(|start, item| {
+            *start >= end || start.saturating_add(i64::from(item.width.bytes())) <= offset
+        });
+    }
+
     fn clobber_call_registers(&mut self, address: InstructionAddress) {
         for register in 1..=5 {
             self.define_register(
                 Register(register),
-                Expression::unknown(format!(
-                    "r{register} after call at {:#x}",
-                    address.vm_address
-                )),
+                Expression::unknown(format!("r{register} after call at pc {}", address.pc)),
                 address,
             );
         }
     }
 }
 
-pub fn normalize_program(program: &mut LowProgram) {
-    let rodata_start = program.rodata.vm_address;
-    let rodata_end = rodata_start.saturating_add(program.rodata.length);
-    for function in &mut program.functions {
-        normalize_function(function, rodata_start, rodata_end);
+fn within_budget(value: &Expression, depth: usize, nodes: &mut usize) -> bool {
+    if depth == 0 || *nodes == 0 {
+        return false;
+    }
+    *nodes -= 1;
+    match value {
+        Expression::Address { base, .. }
+        | Expression::Unary { value: base, .. }
+        | Expression::Cast { value: base, .. }
+        | Expression::Load { address: base, .. } => within_budget(base, depth - 1, nodes),
+        Expression::Binary { left, right, .. } => {
+            within_budget(left, depth - 1, nodes) && within_budget(right, depth - 1, nodes)
+        }
+        _ => true,
     }
 }
 
-fn normalize_function(function: &mut LowFunction, rodata_start: u64, rodata_end: u64) {
+#[derive(Default)]
+struct FlowContext {
+    rodata_start: u64,
+    rodata_end: u64,
+    // Only leaf functions whose writes provably miss the stack qualify.
+    preserves_frame: BTreeSet<usize>,
+}
+
+pub fn normalize_program(program: &mut LowProgram) {
+    let mut context = FlowContext {
+        rodata_start: program.rodata.vm_address,
+        rodata_end: program
+            .rodata
+            .vm_address
+            .saturating_add(program.rodata.length),
+        ..Default::default()
+    };
+    let sign_extend_alu32 = program.sbpf_version != "V2";
+    // Normalize leaves first. This retains spilled values across e.g. an
+    // allocator updating the heap cursor but never trusts an opaque call.
+    let (leaves, callers): (Vec<_>, Vec<_>) = program.functions.iter_mut().partition(|f| {
+        !f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.raw_operation, LowOperation::Call { .. }))
+    });
+    for function in leaves {
+        normalize_function(function, &context, sign_extend_alu32);
+        if function
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .all(|i| match &i.operation {
+                LowOperation::Store {
+                    address: Expression::Constant { value, .. },
+                    ..
+                } => (solana_sbpf::ebpf::MM_HEAP_START..solana_sbpf::ebpf::MM_INPUT_START)
+                    .contains(value),
+                LowOperation::Store { .. }
+                | LowOperation::Syscall { .. }
+                | LowOperation::Unknown { .. } => false,
+                _ => true,
+            })
+        {
+            context.preserves_frame.insert(function.start_pc);
+        }
+    }
+    for function in callers {
+        normalize_function(function, &context, sign_extend_alu32);
+    }
+}
+
+fn normalize_function(function: &mut LowFunction, context: &FlowContext, sign_extend_alu32: bool) {
     if function.blocks.is_empty() {
         return;
     }
-
-    let raw_blocks: BTreeMap<usize, Vec<_>> = function
-        .blocks
-        .iter()
-        .map(|block| {
-            (
-                block.start_pc,
-                block
-                    .instructions
-                    .iter()
-                    .map(|instruction| (instruction.address, instruction.raw_operation.clone()))
-                    .collect(),
-            )
-        })
-        .collect();
-    let predecessors: BTreeMap<usize, Vec<usize>> = function
-        .blocks
-        .iter()
-        .map(|block| (block.start_pc, block.predecessors.clone()))
-        .collect();
 
     let mut entries = BTreeMap::new();
     let mut exits = BTreeMap::new();
@@ -117,10 +171,15 @@ fn normalize_function(function: &mut LowFunction, rodata_start: u64, rodata_end:
     for _ in 0..iteration_limit {
         let mut changed = false;
         for block in &function.blocks {
+            let incoming = merge_predecessors(block.start_pc, &block.predecessors, &exits);
             let incoming = if block.start_pc == function.start_pc {
-                Some(State::function_entry())
+                let initial = State::function_entry(sign_extend_alu32);
+                Some(match incoming {
+                    Some(back_edge) => merge_states(block.start_pc, initial, &back_edge),
+                    None => initial,
+                })
             } else {
-                merge_predecessors(block.start_pc, &block.predecessors, &exits)
+                incoming
             };
             let Some(incoming) = incoming else {
                 continue;
@@ -130,10 +189,13 @@ fn normalize_function(function: &mut LowFunction, rodata_start: u64, rodata_end:
                 changed = true;
             }
             let mut outgoing = incoming;
-            if let Some(instructions) = raw_blocks.get(&block.start_pc) {
-                for (address, operation) in instructions {
-                    transfer(&mut outgoing, operation, *address, rodata_start, rodata_end);
-                }
+            for instruction in &block.instructions {
+                normalize_operation(
+                    &mut outgoing,
+                    &instruction.raw_operation,
+                    instruction.address,
+                    context,
+                );
             }
             if exits.get(&block.start_pc) != Some(&outgoing) {
                 exits.insert(block.start_pc, outgoing);
@@ -146,7 +208,12 @@ fn normalize_function(function: &mut LowFunction, rodata_start: u64, rodata_end:
     }
 
     for block in &mut function.blocks {
-        block.phis = build_phi_nodes(block, entries.get(&block.start_pc), &exits);
+        block.phis = build_phi_nodes(
+            block,
+            entries.get(&block.start_pc),
+            &exits,
+            block.start_pc == function.start_pc,
+        );
         let Some(mut state) = entries.get(&block.start_pc).cloned() else {
             continue;
         };
@@ -155,15 +222,12 @@ fn normalize_function(function: &mut LowFunction, rodata_start: u64, rodata_end:
                 &mut state,
                 &instruction.raw_operation,
                 instruction.address,
-                rodata_start,
-                rodata_end,
+                context,
             );
             instruction.operation = normalized;
             instruction.uses = uses;
         }
     }
-
-    let _ = predecessors;
 }
 
 fn merge_predecessors(
@@ -195,11 +259,18 @@ fn merge_states(block: usize, mut left: State, right: &State) -> State {
     }
 
     left.stack.retain(|offset, value| {
-        right
-            .stack
-            .get(offset)
-            .map(|other| other == value)
-            .unwrap_or(false)
+        let Some(other) = right.stack.get(offset) else {
+            return false;
+        };
+        if value.width != other.width || value.value.expression != other.value.expression {
+            return false;
+        }
+        value
+            .value
+            .definitions
+            .extend_from_slice(&other.value.definitions);
+        dedup_addresses(&mut value.value.definitions);
+        true
     });
     left.memory_definitions
         .extend(right.memory_definitions.iter().copied());
@@ -211,6 +282,7 @@ fn build_phi_nodes(
     block: &LowBasicBlock,
     entry: Option<&State>,
     exits: &BTreeMap<usize, State>,
+    is_entry: bool,
 ) -> Vec<PhiNode> {
     let Some(entry) = entry else {
         return Vec::new();
@@ -224,16 +296,22 @@ fn build_phi_nodes(
             {
                 return None;
             }
-            let sources = block
+            let mut sources: Vec<_> = block
                 .predecessors
                 .iter()
                 .filter_map(|predecessor| {
                     exits.get(predecessor).map(|state| PhiSource {
-                        block: *predecessor,
+                        block: Some(*predecessor),
                         value: state.registers[register].expression.clone(),
                     })
                 })
                 .collect();
+            if is_entry {
+                sources.insert(0, PhiSource {
+                    block: None,
+                    value: if register == 10 { Expression::StackAddress { offset: 0 } } else { Expression::register(register as u8) },
+                });
+            }
             Some(PhiNode {
                 location: ValueLocation::Register {
                     register: Register(register as u8),
@@ -248,9 +326,9 @@ fn normalize_operation(
     state: &mut State,
     operation: &LowOperation,
     address: InstructionAddress,
-    rodata_start: u64,
-    rodata_end: u64,
+    context: &FlowContext,
 ) -> (LowOperation, Vec<DefinitionUse>) {
+    let (rodata_start, rodata_end) = (context.rodata_start, context.rodata_end);
     let mut uses = operation_uses(operation, state);
     let normalized = match operation {
         LowOperation::Assign { destination, value } => {
@@ -289,6 +367,7 @@ fn normalize_operation(
                         definitions: state.memory_definitions.clone(),
                     });
                     let expression = Expression::Load {
+                        pc: address.pc,
                         address: Box::new(Expression::StackAddress { offset }),
                         width: *width,
                     };
@@ -305,6 +384,7 @@ fn normalize_operation(
                     definitions: state.memory_definitions.clone(),
                 });
                 let expression = Expression::Load {
+                    pc: address.pc,
                     address: Box::new(load_address.clone()),
                     width: *width,
                 };
@@ -322,13 +402,19 @@ fn normalize_operation(
             width,
         } => {
             let store_address = resolve_expression(store_address, state, rodata_start, rodata_end);
-            let value = resolve_tracked(value, state, rodata_start, rodata_end);
+            let value = resolve_expression(value, state, rodata_start, rodata_end);
+            let value = if *width == MemoryWidth::U64 {
+                value
+            } else {
+                simplify_cast(value, width.bytes() * 8, false)
+            };
             if let Expression::StackAddress { offset } = store_address {
+                state.invalidate_stack(offset, *width);
                 state.stack.insert(
                     offset,
                     StackValue {
                         value: TrackedValue {
-                            expression: value.expression.clone(),
+                            expression: value.clone(),
                             definitions: vec![address],
                         },
                         width: *width,
@@ -337,14 +423,17 @@ fn normalize_operation(
                 state.memory_definitions = vec![address];
                 LowOperation::Store {
                     address: Expression::StackAddress { offset },
-                    value: value.expression,
+                    value,
                     width: *width,
                 }
             } else {
+                // A computed pointer can alias a prior spill (for example,
+                // r10 plus a nonconstant index or a pointer from a phi).
+                state.stack.clear();
                 state.memory_definitions = vec![address];
                 LowOperation::Store {
                     address: store_address,
-                    value: value.expression,
+                    value,
                     width: *width,
                 }
             }
@@ -365,29 +454,29 @@ fn normalize_operation(
         },
         LowOperation::Call {
             target,
+            target_value,
             arguments,
             result,
         } => {
-            let target = match target {
-                CallTarget::Indirect { register } => {
-                    let value = state.register(*register).expression;
-                    if let Expression::Register { register } = value {
-                        CallTarget::Indirect { register }
-                    } else {
-                        target.clone()
-                    }
-                }
-                _ => target.clone(),
-            };
+            let target_value = target_value
+                .as_ref()
+                .map(|v| Box::new(resolve_expression(v, state, rodata_start, rodata_end)));
             let arguments = arguments
                 .iter()
                 .map(|argument| resolve_expression(argument, state, rodata_start, rodata_end))
-                .collect();
+                .collect::<Vec<_>>();
+            // Pointers to the caller's frame can escape through memory, an
+            // aggregate or a computed register, even on indirect calls.
+            if !matches!(target, CallTarget::Function { pc, .. } if context.preserves_frame.contains(pc))
+            {
+                state.stack.clear();
+            }
             state.define_register(*result, Expression::CallResult { address }, address);
             state.clobber_call_registers(address);
             state.memory_definitions = vec![address];
             LowOperation::Call {
-                target,
+                target: target.clone(),
+                target_value,
                 arguments,
                 result: *result,
             }
@@ -401,10 +490,23 @@ fn normalize_operation(
             let arguments = arguments
                 .iter()
                 .map(|argument| resolve_expression(argument, state, rodata_start, rodata_end))
-                .collect();
-            state.define_register(*result, Expression::CallResult { address }, address);
-            state.clobber_call_registers(address);
-            state.memory_definitions = vec![address];
+                .collect::<Vec<_>>();
+            if !name.starts_with("sol_log_")
+                && !matches!(
+                    name.as_str(),
+                    "sol_get_stack_height"
+                        | "sol_remaining_compute_units"
+                        | "sol_set_return_data"
+                        | "sol_get_epoch_stake"
+                )
+            {
+                state.stack.clear();
+            }
+            if let Some(result) = result {
+                state.define_register(*result, Expression::CallResult { address }, address);
+                state.clobber_call_registers(address);
+                state.memory_definitions = vec![address];
+            }
             LowOperation::Syscall {
                 name: name.clone(),
                 hash: *hash,
@@ -416,6 +518,8 @@ fn normalize_operation(
             value: resolve_expression(value, state, rodata_start, rodata_end),
         },
         LowOperation::Unknown { destination, .. } => {
+            state.stack.clear();
+            state.memory_definitions = vec![address];
             state.define_register(
                 *destination,
                 Expression::unknown(format!("opcode {:#x}", operation_opcode(operation))),
@@ -427,16 +531,6 @@ fn normalize_operation(
     };
     dedup_uses(&mut uses);
     (normalized, uses)
-}
-
-fn transfer(
-    state: &mut State,
-    operation: &LowOperation,
-    address: InstructionAddress,
-    rodata_start: u64,
-    rodata_end: u64,
-) {
-    let _ = normalize_operation(state, operation, address, rodata_start, rodata_end);
 }
 
 fn operation_uses(operation: &LowOperation, state: &State) -> Vec<DefinitionUse> {
@@ -505,22 +599,8 @@ fn collect_expression_registers(expression: &Expression, registers: &mut BTreeSe
         | Expression::StackAddress { .. }
         | Expression::RodataReference { .. }
         | Expression::CallResult { .. }
+        | Expression::Definition { .. }
         | Expression::Phi { .. } => {}
-    }
-}
-
-fn resolve_tracked(
-    expression: &Expression,
-    state: &State,
-    rodata_start: u64,
-    rodata_end: u64,
-) -> TrackedValue {
-    match expression {
-        Expression::Register { register } => state.register(*register),
-        _ => TrackedValue {
-            expression: resolve_expression(expression, state, rodata_start, rodata_end),
-            definitions: Vec::new(),
-        },
     }
 }
 
@@ -530,11 +610,22 @@ fn resolve_expression(
     rodata_start: u64,
     rodata_end: u64,
 ) -> Expression {
-    let resolved = match expression {
+    match expression {
         Expression::Register { register } => state.register(*register).expression,
         Expression::Address { base, offset } => {
             let base = resolve_expression(base, state, rodata_start, rodata_end);
-            simplify_address(base, *offset)
+            // A numeric result overlapping the loaded image is still a number.
+            // Interpret it as an address only when dereferenced.
+            if let Some(value) = constant(&base) {
+                let address = value.wrapping_add_signed(*offset);
+                if (rodata_start..rodata_end).contains(&address) {
+                    Expression::RodataReference { address }
+                } else {
+                    Expression::constant(address, None, 64)
+                }
+            } else {
+                simplify_address(base, *offset)
+            }
         }
         Expression::Binary {
             operator,
@@ -546,16 +637,17 @@ fn resolve_expression(
             resolve_expression(left, state, rodata_start, rodata_end),
             resolve_expression(right, state, rodata_start, rodata_end),
             *width,
+            state.sign_extend_alu32,
         ),
         Expression::Unary {
             operator,
             value,
             width,
-        } => Expression::Unary {
-            operator: *operator,
-            value: Box::new(resolve_expression(value, state, rodata_start, rodata_end)),
-            width: *width,
-        },
+        } => simplify_unary(
+            *operator,
+            resolve_expression(value, state, rodata_start, rodata_end),
+            *width,
+        ),
         Expression::Cast {
             value,
             width,
@@ -565,41 +657,35 @@ fn resolve_expression(
             *width,
             *signed,
         ),
-        Expression::Load { address, width } => Expression::Load {
+        Expression::Load { address, width, pc } => Expression::Load {
+            pc: *pc,
             address: Box::new(resolve_expression(address, state, rodata_start, rodata_end)),
             width: *width,
         },
         _ => expression.clone(),
-    };
-
-    match resolved {
-        Expression::Constant { value, .. } if value >= rodata_start && value < rodata_end => {
-            Expression::RodataReference { address: value }
-        }
-        _ => resolved,
     }
 }
 
 fn simplify_address(base: Expression, offset: i64) -> Expression {
     match base {
         Expression::StackAddress { offset: base } => Expression::StackAddress {
-            offset: base.saturating_add(offset),
+            offset: base.wrapping_add(offset),
         },
         Expression::Address {
             base,
             offset: inner,
         } => Expression::Address {
             base,
-            offset: inner.saturating_add(offset),
+            offset: inner.wrapping_add(offset),
         },
         Expression::Binary {
             operator: BinaryOperator::Add,
             left,
             right,
-            ..
+            width: 64,
         } => {
             if let Some(constant) = signed_constant(&right) {
-                simplify_address(*left, offset.saturating_add(constant))
+                simplify_address(*left, offset.wrapping_add(constant))
             } else {
                 Expression::Address {
                     base: Box::new(Expression::Binary {
@@ -620,49 +706,86 @@ fn simplify_address(base: Expression, offset: i64) -> Expression {
     }
 }
 
+fn simplify_unary(operator: UnaryOperator, value: Expression, width: u8) -> Expression {
+    if let Some(input) = constant(&value) {
+        let output = match operator {
+            UnaryOperator::Negate => input.wrapping_neg(),
+            UnaryOperator::ByteSwap => input.swap_bytes() >> (64 - width),
+            UnaryOperator::LittleEndian => input,
+        };
+        return Expression::constant(output & width_mask(width), None, width);
+    }
+    Expression::Unary {
+        operator,
+        value: Box::new(value),
+        width,
+    }
+}
+
+fn width_mask(width: u8) -> u64 {
+    u64::MAX >> (64 - width)
+}
+
+fn fold_binary(
+    operator: BinaryOperator,
+    left: u64,
+    right: u64,
+    width: u8,
+    sign_extend_alu32: bool,
+) -> Option<u64> {
+    use BinaryOperator::*;
+    let mask = width_mask(width);
+    let (a, b) = (left & mask, right & mask);
+    let shift = (b % u64::from(width)) as u32;
+    let value = match operator {
+        Add => a.wrapping_add(b),
+        Subtract => a.wrapping_sub(b),
+        Multiply => a.wrapping_mul(b),
+        UnsignedMultiplyHigh => ((a as u128 * b as u128) >> 64) as u64,
+        SignedMultiplyHigh => ((a as i64 as i128 * b as i64 as i128) >> 64) as u64,
+        Divide => a.checked_div(b)?,
+        Modulo => a.checked_rem(b)?,
+        SignedDivide if width == 32 => (a as i32).checked_div(b as i32)? as u64,
+        SignedModulo if width == 32 => (a as i32).checked_rem(b as i32)? as u64,
+        SignedDivide => (a as i64).checked_div(b as i64)? as u64,
+        SignedModulo => (a as i64).checked_rem(b as i64)? as u64,
+        BitAnd => a & b,
+        BitOr => a | b,
+        HighOr => a | (b << 32),
+        BitXor => a ^ b,
+        ShiftLeft => a << shift,
+        ShiftRight => a >> shift,
+        ArithmeticShiftRight if width == 32 => ((a as i32) >> shift) as u64,
+        ArithmeticShiftRight => ((a as i64) >> shift) as u64,
+    };
+    Some(
+        if width == 32 && sign_extend_alu32 && matches!(operator, Add | Subtract | Multiply) {
+            value as i32 as i64 as u64
+        } else {
+            value & mask
+        },
+    )
+}
+
 fn simplify_binary(
     operator: BinaryOperator,
     left: Expression,
     right: Expression,
     width: u8,
+    sign_extend_alu32: bool,
 ) -> Expression {
-    if let (Some(left_value), Some(right_value)) = (constant(&left), constant(&right)) {
-        let mask = if width == 32 {
-            u32::MAX as u64
-        } else {
-            u64::MAX
-        };
-        let value = match operator {
-            BinaryOperator::Add => left_value.wrapping_add(right_value),
-            BinaryOperator::Subtract => left_value.wrapping_sub(right_value),
-            BinaryOperator::Multiply => left_value.wrapping_mul(right_value),
-            BinaryOperator::Divide if right_value != 0 => left_value / right_value,
-            BinaryOperator::Modulo if right_value != 0 => left_value % right_value,
-            BinaryOperator::BitAnd => left_value & right_value,
-            BinaryOperator::BitOr => left_value | right_value,
-            BinaryOperator::BitXor => left_value ^ right_value,
-            BinaryOperator::ShiftLeft => left_value.wrapping_shl(right_value as u32),
-            BinaryOperator::ShiftRight => left_value.wrapping_shr(right_value as u32),
-            BinaryOperator::ArithmeticShiftRight => {
-                ((left_value as i64).wrapping_shr(right_value as u32)) as u64
-            }
-            BinaryOperator::Divide | BinaryOperator::Modulo => {
-                return Expression::Binary {
-                    operator,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    width,
-                }
-            }
-        } & mask;
-        return Expression::constant(value, None, width);
+    if let (Some(a), Some(b)) = (constant(&left), constant(&right)) {
+        // Leave division by zero and signed overflow explicit.
+        if let Some(value) = fold_binary(operator, a, b, width, sign_extend_alu32) {
+            return Expression::constant(value, None, width);
+        }
     }
 
-    if operator == BinaryOperator::Add {
+    if width == 64 && operator == BinaryOperator::Add {
         if let Expression::StackAddress { offset } = left {
             if let Some(addend) = signed_constant(&right) {
                 return Expression::StackAddress {
-                    offset: offset.saturating_add(addend),
+                    offset: offset.wrapping_add(addend),
                 };
             }
             return Expression::Binary {
@@ -674,7 +797,7 @@ fn simplify_binary(
         }
     }
 
-    if operator == BinaryOperator::ShiftRight {
+    if width == 64 && operator == BinaryOperator::ShiftRight {
         if let Expression::Binary {
             operator: BinaryOperator::ShiftLeft,
             left: inner,
@@ -702,10 +825,10 @@ fn simplify_binary(
 
 fn simplify_cast(value: Expression, width: u8, signed: bool) -> Expression {
     if let Some(constant) = constant(&value) {
-        let value = if width == 32 {
-            constant & u32::MAX as u64
+        let value = if signed {
+            ((constant << (64 - width)) as i64 >> (64 - width)) as u64
         } else {
-            constant
+            constant & width_mask(width)
         };
         Expression::constant(value, None, width)
     } else {
@@ -772,22 +895,21 @@ mod tests {
 
     #[test]
     fn combines_copy_and_address_arithmetic() {
-        let mut state = State::function_entry();
+        let mut state = State::function_entry(true);
         let at = InstructionAddress {
             pc: 1,
             vm_address: 0x1008,
         };
-        transfer(
+        normalize_operation(
             &mut state,
             &LowOperation::Assign {
                 destination: Register(3),
                 value: Expression::register(1),
             },
             at,
-            0,
-            0,
+            &FlowContext::default(),
         );
-        transfer(
+        normalize_operation(
             &mut state,
             &LowOperation::Assign {
                 destination: Register(3),
@@ -799,8 +921,7 @@ mod tests {
                 },
             },
             at,
-            0,
-            0,
+            &FlowContext::default(),
         );
 
         assert_eq!(
@@ -822,12 +943,12 @@ mod tests {
 
     #[test]
     fn propagates_stack_spills() {
-        let mut state = State::function_entry();
+        let mut state = State::function_entry(true);
         let at = InstructionAddress {
             pc: 1,
             vm_address: 0x1008,
         };
-        transfer(
+        normalize_operation(
             &mut state,
             &LowOperation::Store {
                 address: Expression::StackAddress { offset: -8 },
@@ -835,8 +956,7 @@ mod tests {
                 width: MemoryWidth::U64,
             },
             at,
-            0,
-            0,
+            &FlowContext::default(),
         );
         let (operation, _) = normalize_operation(
             &mut state,
@@ -846,8 +966,7 @@ mod tests {
                 width: MemoryWidth::U64,
             },
             at,
-            0,
-            0,
+            &FlowContext::default(),
         );
         assert!(matches!(
             operation,

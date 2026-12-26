@@ -22,7 +22,7 @@ impl AppState {
     /// # Behavior
     ///
     /// If no command is matched, it logs a message without performing any action.
-    pub async fn run_cli(&mut self) {
+    pub async fn run_cli(&mut self) -> anyhow::Result<()> {
         match &self.cli.command {
             Commands::Reverse {
                 mode,
@@ -31,17 +31,22 @@ impl AppState {
                 labeling,
                 reduced,
                 only_entrypoint,
-            } => self.run_reverse(
-                mode.clone(),
-                out_dir.clone(),
-                bytecodes_file.clone(),
-                *labeling,
-                *reduced,
-                *only_entrypoint,
-            ),
-            cmd @ Commands::Decompile { .. } => self.run_decompile(
-                &commands::decompile_command::DecompileCmd::new_from_clap(cmd),
-            ),
+            } => {
+                commands::reverse_command::run(
+                    mode.clone(),
+                    out_dir.clone(),
+                    bytecodes_file.clone(),
+                    *labeling,
+                    *reduced,
+                    *only_entrypoint,
+                )?;
+                info!("Reverse (static analysis) completed.");
+            }
+            cmd @ Commands::Decompile { .. } => {
+                let command = commands::decompile_command::DecompileCmd::new_from_clap(cmd);
+                commands::decompile_command::run(&command)?;
+                info!("Semantic decompilation completed.");
+            }
             Commands::Dotting {
                 config,
                 reduced_dot_path,
@@ -76,6 +81,7 @@ impl AppState {
             }
             _ => info!("No command selected"),
         }
+        Ok(())
     }
 
     /// Executes the build command for the given project path and stores the result.
@@ -112,47 +118,6 @@ impl AppState {
         match commands::sast_command::run(cmd) {
             Ok(ss) => self.sast_states.extend(ss),
             Err(e) => error!("An error occurred during SAST of {} {}", cmd.target_dir, e),
-        }
-    }
-
-    /// Runs reverse engineering (static analysis) based on compiled bytecode.
-    ///
-    /// # Arguments
-    ///
-    /// * `mode` - The mode of analysis (e.g., disass, cfg, both).
-    /// * `out_dir` - Directory to write output files.
-    /// * `bytecodes_file` - Path to the compiled eBPF bytecode (.so).
-    /// * `labeling` - Whether to enable symbol and section labeling.
-    ///
-    /// # Side Effects
-    ///
-    /// Logs success or error messages based on the result.
-    fn run_reverse(
-        &mut self,
-        mode: String,
-        out_dir: String,
-        bytecodes_file: String,
-        labeling: bool,
-        reduced: bool,
-        only_entrypoint: bool,
-    ) {
-        match commands::reverse_command::run(
-            mode,
-            out_dir,
-            bytecodes_file,
-            labeling,
-            reduced,
-            only_entrypoint,
-        ) {
-            Ok(_) => info!("Reverse (static analysis) completed."),
-            Err(e) => error!("An error occurred during reverse (static analysis): {}", e),
-        }
-    }
-
-    fn run_decompile(&mut self, cmd: &commands::decompile_command::DecompileCmd) {
-        match commands::decompile_command::run(cmd) {
-            Ok(_) => info!("Semantic decompilation completed."),
-            Err(error) => error!("Semantic decompilation failed: {}", error),
         }
     }
 

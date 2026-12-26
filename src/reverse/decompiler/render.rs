@@ -1,9 +1,11 @@
-use super::low_ir::{BinaryOperator, CallTarget, ComparisonOperator, UnaryOperator};
+use super::cpi::{CpiAction, CpiInstruction, TokenTransferKind};
+use super::low_ir::{CallTarget, ComparisonOperator, Expression};
 use super::semantic::{
-    AccountConstraint, AccountField, SemanticExpression, SemanticOperation, SemanticProgram,
-    SemanticStatement,
+    AccountConstraint, AccountField, AnnotationKind, ArithmeticOperator, SemanticAnnotation,
+    SemanticExpression, SemanticOperation, SemanticProgram, SemanticStatement,
 };
-use std::fmt::Write;
+use super::summary::{Invocation, OperationCounts};
+use std::{collections::BTreeMap, fmt::Write};
 
 pub fn render_pseudocode(program: &SemanticProgram) -> String {
     let mut output = String::new();
@@ -25,12 +27,102 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
     )
     .unwrap();
 
+    let counts = &program.counts;
+    writeln!(
+        output,
+        "# [pc] is an instruction slot, VM address = {:#x} + pc * 8",
+        program.text_vm_address
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "# entry_rN is a function input. read_PC refers to the value read at that slot."
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "# call_result_PC is r0 after the call at that slot."
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "# Static totals include pointer arithmetic and shared helpers."
+    )
+    .unwrap();
+    writeln!(output, "# {}", render_counts(counts)).unwrap();
+    writeln!(
+        output,
+        "# Unknown syscalls = {}. Transfer requests can fail or be skipped at runtime.",
+        counts.unknown_syscalls
+    )
+    .unwrap();
+
+    let mut handler_names: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for handler in program
+        .functions
+        .iter()
+        .flat_map(|f| &f.instruction_handlers)
+    {
+        if handler_names.is_empty() {
+            writeln!(
+                output,
+                "\n# Reachable counts include the handler and each resolved helper once."
+            )
+            .unwrap();
+            writeln!(output, "handlers:").unwrap();
+        }
+        handler_names
+            .entry(handler.target_pc)
+            .or_default()
+            .push(&handler.target_name);
+        writeln!(
+            output,
+            "    {} (0x{}) -> pc {}",
+            handler.target_name,
+            hex_bytes(&handler.discriminator),
+            handler.target_pc
+        )
+        .unwrap();
+        if let Some(effects) = &handler.effects {
+            writeln!(output, "        direct: {}", render_counts(&effects.direct)).unwrap();
+            writeln!(
+                output,
+                "        reachable: {} functions, {}",
+                effects.reachable_function_count,
+                render_counts(&effects.reachable)
+            )
+            .unwrap();
+            for site in &effects.invocations {
+                writeln!(output, "        CPI site [{}] {}", site.pc, site.syscall).unwrap();
+                let requests = effects
+                    .wrapped_requests
+                    .iter()
+                    .filter(|r| r.pc == site.pc)
+                    .collect::<Vec<_>>();
+                if !requests.iter().any(|r| r.call_path == site.call_path) || site.action.is_some()
+                {
+                    render_invocation_path(&mut output, site);
+                }
+                for request in requests {
+                    render_invocation_path(&mut output, request);
+                }
+            }
+        }
+    }
+    writeln!(output).unwrap();
+
     if !program.accounts.is_empty() {
         writeln!(output, "accounts:").unwrap();
         for account in &program.accounts {
             writeln!(output, "    {}:", account_name(account.account)).unwrap();
-            for constraint in &account.constraints {
-                writeln!(output, "        {} = True", constraint_name(*constraint)).unwrap();
+            if !account.constraints.is_empty() {
+                let names = account
+                    .constraints
+                    .iter()
+                    .map(|c| constraint_name(*c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(output, "        inferred_checks = [{names}]").unwrap();
             }
             if !account.observed_fields.is_empty() {
                 let fields = account
@@ -74,87 +166,52 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
         writeln!(output).unwrap();
     }
 
-    let handler_targets = program
-        .functions
-        .iter()
-        .flat_map(|function| &function.instruction_handlers)
-        .map(|handler| handler.target_pc)
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut functions = program
-        .functions
-        .iter()
-        .filter(|function| {
-            function.is_entrypoint
-                || handler_targets.contains(&function.start_pc)
-                || function
-                    .blocks
-                    .iter()
-                    .flat_map(|block| &block.statements)
-                    .any(|statement| {
-                        matches!(
-                            statement.recognizer.as_str(),
-                            "program_input" | "instruction_dispatcher" | "account_constraint"
-                        ) || matches!(
-                            &statement.operation,
-                            SemanticOperation::Invoke { .. }
-                                | SemanticOperation::DeriveProgramAddress { .. }
-                                | SemanticOperation::ReadSysvar { .. }
-                                | SemanticOperation::Hash { .. }
-                        )
-                    })
-        })
-        .collect::<Vec<_>>();
-    let omitted_functions = program.functions.len().saturating_sub(functions.len());
-    if omitted_functions > 0 {
-        writeln!(
-            output,
-            "# {omitted_functions} support-only functions omitted; see functions.json and semantic_ir.json\n"
+    let mut functions = program.functions.iter().collect::<Vec<_>>();
+    functions.sort_by_key(|function| {
+        (
+            !function.is_entrypoint,
+            !handler_names.contains_key(&function.start_pc),
+            function.start_pc,
         )
-        .unwrap();
-    }
-    functions.sort_by_key(|function| (!function.is_entrypoint, function.start_pc));
+    });
     for function in functions {
-        let semantic_only = !function.is_entrypoint
-            && !handler_targets.contains(&function.start_pc)
-            && !function
-                .blocks
-                .iter()
-                .flat_map(|block| &block.statements)
-                .any(|statement| statement.recognizer == "instruction_dispatcher");
-        if function.is_entrypoint && function.name == "entrypoint" {
-            writeln!(output, "entrypoint:").unwrap();
+        let title = if function.is_entrypoint {
+            "entrypoint".into()
         } else {
-            let keyword = if function.is_entrypoint {
-                "entrypoint"
-            } else {
-                "function"
-            };
-            writeln!(output, "{keyword} {}:", function.name).unwrap();
-        }
-        if function
-            .blocks
-            .iter()
-            .all(|block| block.statements.is_empty())
-        {
-            writeln!(output, "    pass\n").unwrap();
-            continue;
-        }
-        let show_blocks = function.blocks.len() > 1;
+            format!("function {}", function.name)
+        };
+        let names = handler_names
+            .get(&function.start_pc)
+            .map(|names| format!(" ({})", names.join(", ")))
+            .unwrap_or_default();
+        writeln!(output, "{title}:  # pc {}{names}", function.start_pc).unwrap();
         for block in &function.blocks {
-            let statements = block
-                .statements
-                .iter()
-                .filter(|statement| !semantic_only || statement.recognizer != "low_ir_fallback")
-                .collect::<Vec<_>>();
-            if statements.is_empty() {
-                continue;
+            writeln!(output, "    block_{}:", block.start_pc).unwrap();
+            for phi in &block.phis {
+                let sources = phi
+                    .sources
+                    .iter()
+                    .map(|source| {
+                        let origin = source
+                            .block
+                            .map(|pc| format!("block_{pc}"))
+                            .unwrap_or_else(|| "entry".into());
+                        format!("{origin}: {}", render_expression(&source.value))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    output,
+                    "        phi_block_{}_r{} = phi({sources})",
+                    block.start_pc, phi.register.0
+                )
+                .unwrap();
             }
-            if show_blocks {
-                writeln!(output, "    block_{}:", block.start_pc).unwrap();
-            }
-            let indent = if show_blocks { "        " } else { "    " };
-            for statement in statements {
-                render_statement(&mut output, indent, statement);
+            for statement in &block.statements {
+                for annotation in &statement.annotations {
+                    render_annotation(&mut output, annotation);
+                }
+                render_statement(&mut output, statement, &program.sbpf_version);
             }
         }
         writeln!(output).unwrap();
@@ -162,31 +219,91 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
     output
 }
 
-fn render_statement(output: &mut String, indent: &str, statement: &SemanticStatement) {
-    match &statement.operation {
-        SemanticOperation::ParseProgramInput => {
+fn render_counts(counts: &OperationCounts) -> String {
+    let adds = counts.by_mnemonic.get("add64").copied().unwrap_or_default();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    format!("{} instruction{}, {} ALU ({adds} add64), {} call{} ({} unresolved), {} CPI site{}, transfer requests (token={}, system={})",
+        counts.instructions, plural(counts.instructions), counts.arithmetic, counts.calls, plural(counts.calls),
+        counts.unresolved_calls, counts.cpi_calls, plural(counts.cpi_calls), counts.token_transfers, counts.system_transfers)
+}
+
+fn render_invocation_path(output: &mut String, site: &Invocation) {
+    let mut path = site
+        .call_path
+        .iter()
+        .map(|call| call.pc.to_string())
+        .collect::<Vec<_>>();
+    path.push(site.pc.to_string());
+    let program = site.program_id.as_deref().unwrap_or("?");
+    let signers = match site.signed {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "?",
+    };
+    writeln!(
+        output,
+        "            path {}  program={program} signer_seeds={signers}",
+        path.join(" -> ")
+    )
+    .unwrap();
+    if let Some(action) = render_action(site.action.as_ref()) {
+        writeln!(
+            output,
+            "                {action}  # values in function at pc {}, confidence {:.2}",
+            site.context_function_pc, site.confidence
+        )
+        .unwrap();
+    }
+}
+
+fn render_annotation(output: &mut String, annotation: &SemanticAnnotation) {
+    let indent = format!("        # inferred ({:.2}) ", annotation.confidence);
+    match &annotation.operation {
+        AnnotationKind::CpiRequest { request } => {
+            let action = render_action(request.action.as_ref()).unwrap_or_default();
+            writeln!(
+                output,
+                "{indent}CPI via pc {} program={} {action}",
+                request.pc,
+                request.program_id.as_deref().unwrap_or("?")
+            )
+            .unwrap();
+        }
+        AnnotationKind::ParseProgramInput => {
             writeln!(
                 output,
                 "{indent}program_id, accounts, instruction_data = parse_program_input(program_input)"
             )
             .unwrap();
         }
-        SemanticOperation::InstructionDispatch {
+        AnnotationKind::FrameworkDispatch {
             discriminator,
-            discriminator_length,
-            target_name,
-            ..
+            name,
+            match_block,
         } => {
             writeln!(
                 output,
-                "{indent}instruction discriminator 0x{} (length={}) -> {}",
+                "{indent}framework discriminator 0x{} -> {name} (block_{match_block})",
+                hex_bytes(discriminator)
+            )
+            .unwrap();
+        }
+        AnnotationKind::InstructionDispatch {
+            discriminator,
+            discriminator_length,
+            target_name,
+            target_pc,
+        } => {
+            writeln!(
+                output,
+                "{indent}instruction discriminator 0x{} (length={}) -> {} (pc {target_pc})",
                 hex_bytes(discriminator),
                 discriminator_length,
                 target_name
             )
             .unwrap();
         }
-        SemanticOperation::RequireAccount {
+        AnnotationKind::RequireAccount {
             account,
             constraint,
             expected,
@@ -221,18 +338,104 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
                 writeln!(output, "{indent}require {requirement}").unwrap();
             }
         }
-        SemanticOperation::Log { message, arguments } => {
+        AnnotationKind::AnchorError { code, name, source } => {
+            let location = source
+                .as_ref()
+                .map(|s| format!(" at {:?}:{}", s.file, s.line))
+                .unwrap_or_default();
+            writeln!(
+                output,
+                "{indent}possible AnchorError::{name}({code}){location}"
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn render_statement(output: &mut String, statement: &SemanticStatement, version: &str) {
+    let indent = format!("        [{:>5}] ", statement.pc);
+    let result = format!("call_result_{}", statement.pc);
+    match &statement.operation {
+        SemanticOperation::Arithmetic {
+            destination,
+            operator,
+            width,
+            operands,
+            result,
+        } => {
+            let args = operands
+                .iter()
+                .map(|operand| match operand {
+                    Expression::Register { register } => format!("r{}", register.0),
+                    Expression::Constant {
+                        value,
+                        signed_value,
+                        ..
+                    } => signed_value
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| value.to_string()),
+                    _ => "?".into(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let op = operator.mnemonic(*width, version);
+            write!(output, "{indent}r{} = {op}({args})", destination.0).unwrap();
+            if !matches!(
+                result,
+                SemanticExpression::Binary { .. } | SemanticExpression::Unary { .. }
+            ) {
+                write!(output, "  # {}", render_expression(result)).unwrap();
+            }
+            writeln!(output).unwrap();
+        }
+        SemanticOperation::Assign { destination, value } => {
+            writeln!(
+                output,
+                "{indent}r{} = {}",
+                destination.0,
+                render_expression(value)
+            )
+            .unwrap();
+        }
+        SemanticOperation::Load {
+            destination,
+            address,
+            width,
+            value,
+        } => {
+            write!(
+                output,
+                "{indent}r{} = load{}({})",
+                destination.0,
+                width.bytes() * 8,
+                render_expression(address)
+            )
+            .unwrap();
+            if !matches!(value, SemanticExpression::Load { pc, .. } if *pc == statement.pc) {
+                write!(output, "  # {}", render_expression(value)).unwrap();
+            }
+            writeln!(output).unwrap();
+        }
+        SemanticOperation::Log {
+            name,
+            message,
+            arguments,
+        } => {
             if let Some(message) = message {
-                writeln!(output, "{indent}log({message:?})").unwrap();
+                writeln!(output, "{indent}{result} = log({message:?})").unwrap();
             } else {
-                writeln!(output, "{indent}log({})", render_expressions(arguments)).unwrap();
+                writeln!(
+                    output,
+                    "{indent}{result} = {name}({})",
+                    render_expressions(arguments)
+                )
+                .unwrap();
             }
         }
         SemanticOperation::MemoryOperation { name, arguments } => {
             writeln!(
                 output,
-                "{indent}{}({})",
-                name.trim_start_matches("sol_"),
+                "{indent}{result} = {name}({})",
                 render_expressions(arguments)
             )
             .unwrap();
@@ -243,7 +446,7 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
         } => {
             writeln!(
                 output,
-                "{indent}hash_{algorithm}({})",
+                "{indent}{result} = hash_{algorithm}({})",
                 render_expressions(arguments)
             )
             .unwrap();
@@ -254,70 +457,110 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
             accounts,
             account_count,
             signer_seeds,
+            signer_seed_count,
+            name,
+            decoded,
         } => {
-            let name = if *signed { "invoke_signed" } else { "invoke" };
-            writeln!(output, "{indent}{name}(").unwrap();
-            writeln!(
+            let invocation = match signed {
+                Some(true) => "invoke_signed",
+                Some(false) => "invoke",
+                None => "invoke_unknown_signers",
+            };
+            write!(
                 output,
-                "{indent}    instruction={},",
-                render_expression(instruction)
-            )
-            .unwrap();
-            writeln!(
-                output,
-                "{indent}    accounts={},",
-                render_expression(accounts)
-            )
-            .unwrap();
-            writeln!(
-                output,
-                "{indent}    account_count={},",
+                "{indent}{result} = {invocation}(instruction={}, accounts={}, account_count={}",
+                render_expression(instruction),
+                render_expression(accounts),
                 render_expression(account_count)
             )
             .unwrap();
             if let Some(seeds) = signer_seeds {
-                writeln!(
+                write!(
                     output,
-                    "{indent}    signer_seeds={},",
-                    render_expression(seeds)
+                    ", signer_seeds={}, signer_seed_count={}",
+                    render_expression(seeds),
+                    render_expression(signer_seed_count)
                 )
                 .unwrap();
             }
-            writeln!(output, "{indent})").unwrap();
+            writeln!(output, ")  # {name}").unwrap();
+            if let Some(decoded) = decoded {
+                writeln!(output, "                # {}", render_cpi(decoded)).unwrap();
+            }
         }
         SemanticOperation::DeriveProgramAddress {
             find_bump,
             seeds,
             seed_count,
             program_id,
+            destination,
+            bump_destination,
         } => {
             let name = if *find_bump { "find_pda" } else { "derive_pda" };
-            writeln!(
+            write!(
                 output,
-                "{indent}{name}(seeds={}, seed_count={}, program_id={})",
+                "{indent}{result} = {name}(seeds={}, seed_count={}, program_id={}, out={}",
                 render_expression(seeds),
                 render_expression(seed_count),
-                render_expression(program_id)
+                render_expression(program_id),
+                render_expression(destination)
             )
             .unwrap();
+            if let Some(bump) = bump_destination {
+                write!(output, ", bump_out={}", render_expression(bump)).unwrap();
+            }
+            writeln!(output, ")").unwrap();
         }
-        SemanticOperation::ReadSysvar { name, destination } => {
+        SemanticOperation::ReadSysvar {
+            name, arguments, ..
+        } => {
             writeln!(
                 output,
-                "{indent}{} = sysvar.{}",
-                render_expression(destination),
-                name
+                "{indent}{result} = read_{name}({})",
+                render_expressions(arguments)
             )
             .unwrap();
         }
-        SemanticOperation::AnchorError { code, name } => {
-            writeln!(output, "{indent}raise AnchorError::{name}({code})").unwrap();
+        SemanticOperation::SetReturnData { data, length } => {
+            writeln!(
+                output,
+                "{indent}{result} = set_return_data(data={}, length={})",
+                render_expression(data),
+                render_expression(length)
+            )
+            .unwrap();
+        }
+        SemanticOperation::GetReturnData {
+            destination,
+            capacity,
+            program_id_destination,
+        } => {
+            writeln!(
+                output,
+                "{indent}{result} = get_return_data(out={}, capacity={}, program_id_out={})",
+                render_expression(destination),
+                render_expression(capacity),
+                render_expression(program_id_destination)
+            )
+            .unwrap();
+        }
+        SemanticOperation::Terminate { name, arguments } => {
+            writeln!(
+                output,
+                "{indent}{name}({})  # terminates execution",
+                render_expressions(arguments)
+            )
+            .unwrap();
         }
         SemanticOperation::Syscall { name, arguments } => {
+            let hash = statement
+                .syscall_hash
+                .filter(|_| name == "unknown_syscall")
+                .map(|hash| format!(" [{hash:#010x}]"))
+                .unwrap_or_default();
             writeln!(
                 output,
-                "{indent}syscall {}({})",
-                name,
+                "{indent}{result} = syscall {name}{hash}({})",
                 render_expressions(arguments)
             )
             .unwrap();
@@ -339,14 +582,27 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
         SemanticOperation::Jump { target } => {
             writeln!(output, "{indent}goto block_{target}").unwrap();
         }
-        SemanticOperation::Call { target, arguments } => {
-            writeln!(
+        SemanticOperation::Call {
+            target,
+            target_value,
+            arguments,
+        } => {
+            let call = match target {
+                CallTarget::Function { .. } => "call",
+                CallTarget::Unknown { .. } => "unknown_call",
+                CallTarget::Indirect { .. } => "call_indirect",
+            };
+            write!(
                 output,
-                "{indent}unknown_call {}({})",
+                "{indent}{result} = {call} {}({})",
                 render_call_target(target),
                 render_expressions(arguments)
             )
             .unwrap();
+            if let Some(value) = target_value {
+                write!(output, "  # target = {}", render_expression(value)).unwrap();
+            }
+            writeln!(output).unwrap();
         }
         SemanticOperation::Store {
             address,
@@ -363,13 +619,7 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
             .unwrap();
         }
         SemanticOperation::Return { value } => {
-            if is_constant(value, 0) {
-                writeln!(output, "{indent}return SUCCESS").unwrap();
-            } else if let SemanticExpression::Constant { value, .. } = value {
-                writeln!(output, "{indent}return Error({value})").unwrap();
-            } else {
-                writeln!(output, "{indent}return {}", render_expression(value)).unwrap();
-            }
+            writeln!(output, "{indent}return {}", render_expression(value)).unwrap();
         }
         SemanticOperation::Unknown {
             opcode,
@@ -386,14 +636,77 @@ fn render_statement(output: &mut String, indent: &str, statement: &SemanticState
             .unwrap();
         }
     }
-    if let (Some(first), Some(last)) = (statement.evidence.first(), statement.evidence.last()) {
-        writeln!(
-            output,
-            "{indent}# evidence: {:#x}..{:#x}; confidence: {:.2}; {}",
-            first.start, last.end, statement.confidence, statement.recognizer
+}
+
+fn render_cpi(decoded: &CpiInstruction) -> String {
+    let display = |expr: &Option<SemanticExpression>| {
+        expr.as_ref()
+            .map(render_expression)
+            .unwrap_or_else(|| "?".into())
+    };
+    let id = decoded.program_id.as_deref().unwrap_or("?");
+    let description = render_action(decoded.action.as_ref()).unwrap_or_else(|| {
+        format!(
+            "data={}, length={}",
+            display(&decoded.data),
+            display(&decoded.data_length)
+        )
+    });
+    format!(
+        "inferred ({:.2}) CPI program={id} {description}",
+        decoded.confidence
+    )
+}
+
+fn render_action(action: Option<&CpiAction>) -> Option<String> {
+    let display = |expr: &Option<SemanticExpression>| {
+        expr.as_ref()
+            .map(render_expression)
+            .unwrap_or_else(|| "?".into())
+    };
+    let action = action?;
+    let mut description = match action {
+        CpiAction::TokenTransfer {
+            variant,
+            amount,
+            decimals,
+            fee,
+            ..
+        } => {
+            let amount = display(amount);
+            match variant {
+                TokenTransferKind::Transfer => format!("token.transfer(amount={amount})"),
+                TokenTransferKind::TransferChecked => format!(
+                    "token.transfer_checked(amount={amount}, decimals={})",
+                    display(decimals)
+                ),
+                TokenTransferKind::TransferCheckedWithFee => format!(
+                    "token.transfer_checked_with_fee(amount={amount}, decimals={}, fee={})",
+                    display(decimals),
+                    display(fee)
+                ),
+            }
+        }
+        CpiAction::SystemTransfer { lamports, .. } => {
+            format!("system.transfer(lamports={})", display(lamports))
+        }
+    };
+    for account in action.accounts() {
+        let key = account
+            .pubkey
+            .clone()
+            .unwrap_or_else(|| display(&account.pubkey_pointer));
+        let flag = |value: Option<bool>| value.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+        write!(
+            description,
+            " {:?}={key} (signer={}, writable={})",
+            account.role,
+            flag(account.is_signer),
+            flag(account.is_writable)
         )
         .unwrap();
     }
+    Some(description)
 }
 
 fn render_condition(condition: &super::semantic::SemanticCondition) -> String {
@@ -410,11 +723,19 @@ fn render_condition(condition: &super::semantic::SemanticCondition) -> String {
         ComparisonOperator::SignedLessOrEqual => "<= signed",
         ComparisonOperator::BitSet => "bitset",
     };
+    let side = |expr| {
+        let rendered = render_expression(expr);
+        if condition.width == 32 {
+            format!("u32({rendered})")
+        } else {
+            rendered
+        }
+    };
     format!(
         "{} {} {}",
-        render_expression(&condition.left),
+        side(&condition.left),
         operator,
-        render_expression(&condition.right)
+        side(&condition.right)
     )
 }
 
@@ -428,16 +749,9 @@ pub fn render_expression(expression: &SemanticExpression) -> String {
             .filter(|signed| *signed < 0)
             .map(|signed| signed.to_string())
             .unwrap_or_else(|| value.to_string()),
-        SemanticExpression::Register { register } => format!("r{}", register.0),
+        SemanticExpression::Register { register } => format!("entry_r{}", register.0),
         SemanticExpression::Stack { offset } => format!("stack[{}]", format_offset(*offset)),
-        SemanticExpression::Rodata {
-            address,
-            string: Some(string),
-        } => format!("{string:?}@{address:#x}"),
-        SemanticExpression::Rodata {
-            address,
-            string: None,
-        } => format!("rodata[{address:#x}]"),
+        SemanticExpression::Rodata { address } => format!("rodata[{address:#x}]"),
         SemanticExpression::ProgramInput => "program_input".to_string(),
         SemanticExpression::ProgramId => "program_id".to_string(),
         SemanticExpression::AccountsPointer => "accounts".to_string(),
@@ -484,19 +798,22 @@ pub fn render_expression(expression: &SemanticExpression) -> String {
             operator,
             left,
             right,
-            ..
+            width,
         } => format!(
-            "({} {} {})",
+            "{}{width}({}, {})",
+            ArithmeticOperator::Binary(*operator).name(),
             render_expression(left),
-            binary_operator(*operator),
             render_expression(right)
         ),
         SemanticExpression::Unary {
-            operator, value, ..
-        } => match operator {
-            UnaryOperator::Negate => format!("-{}", render_expression(value)),
-            UnaryOperator::ByteSwap => format!("byteswap({})", render_expression(value)),
-        },
+            operator,
+            value,
+            width,
+        } => format!(
+            "{}{width}({})",
+            ArithmeticOperator::Unary(*operator).name(),
+            render_expression(value)
+        ),
         SemanticExpression::Cast {
             value,
             width,
@@ -507,12 +824,9 @@ pub fn render_expression(expression: &SemanticExpression) -> String {
             width,
             render_expression(value)
         ),
-        SemanticExpression::Load { address, width } => {
-            format!("load{}({})", width.bytes() * 8, render_expression(address))
-        }
-        SemanticExpression::CallResult { vm_address } => {
-            format!("call_result_{vm_address:x}")
-        }
+        SemanticExpression::Load { pc, .. } => format!("read_{pc}"),
+        SemanticExpression::Definition { pc, register } => format!("r{}_at_pc_{pc}", register.0),
+        SemanticExpression::CallResult { pc, .. } => format!("call_result_{pc}"),
         SemanticExpression::Phi { block, register } => register
             .map(|register| format!("phi_block_{block}_r{}", register.0))
             .unwrap_or_else(|| format!("phi_block_{block}")),
@@ -529,25 +843,10 @@ fn render_expressions(expressions: &[SemanticExpression]) -> String {
 
 fn render_call_target(target: &CallTarget) -> String {
     match target {
-        CallTarget::Function { name, .. } => name.clone(),
+        CallTarget::Function { name, pc } if name == &format!("function_{pc}") => name.clone(),
+        CallTarget::Function { name, pc } => format!("{name}@{pc}"),
         CallTarget::Unknown { key } => format!("function_{key}"),
         CallTarget::Indirect { register } => format!("r{}", register.0),
-    }
-}
-
-fn binary_operator(operator: BinaryOperator) -> &'static str {
-    match operator {
-        BinaryOperator::Add => "+",
-        BinaryOperator::Subtract => "-",
-        BinaryOperator::Multiply => "*",
-        BinaryOperator::Divide => "/",
-        BinaryOperator::Modulo => "%",
-        BinaryOperator::BitAnd => "&",
-        BinaryOperator::BitOr => "|",
-        BinaryOperator::BitXor => "^",
-        BinaryOperator::ShiftLeft => "<<",
-        BinaryOperator::ShiftRight => ">>",
-        BinaryOperator::ArithmeticShiftRight => ">> signed",
     }
 }
 
@@ -567,8 +866,11 @@ fn account_field_name(field: AccountField) -> &'static str {
 fn account_name(account: super::semantic::AccountReference) -> String {
     match account {
         super::semantic::AccountReference::Input { index } => format!("account_{index}"),
-        super::semantic::AccountReference::FunctionArgument { register } => {
-            format!("account_arg_r{}", register.0)
+        super::semantic::AccountReference::FunctionArgument {
+            function_pc,
+            register,
+        } => {
+            format!("account_arg_r{}_in_{}", register.0, function_pc)
         }
     }
 }
@@ -581,10 +883,6 @@ fn constraint_name(constraint: AccountConstraint) -> &'static str {
         AccountConstraint::Owner => "owner_checked",
         AccountConstraint::Address => "address_checked",
     }
-}
-
-fn is_constant(expression: &SemanticExpression, expected: u64) -> bool {
-    matches!(expression, SemanticExpression::Constant { value, .. } if *value == expected)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

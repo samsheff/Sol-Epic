@@ -2,190 +2,80 @@
 // licensed under the MIT license.
 // See https://github.com/anza-xyz/sbpf
 
-use indicatif::ProgressIterator;
-use log::debug;
-use solana_sbpf::{ebpf, program::SBPFVersion, static_analysis::Analysis};
-
-use crate::helpers;
-use crate::reverse::immediate_tracker::ImmediateTracker;
-use crate::reverse::rusteq::translate_to_rust;
-use crate::reverse::syscalls::get_syscall_signature;
-use crate::reverse::utils::{
-    format_bytes, get_rodata_region_start, is_rodata_address, update_string_resolution,
-    RegisterTracker, MAX_BYTES_USED_TO_READ_FOR_IMMEDIATE_STRING_REPR,
+use super::{
+    immediate_tracker::ImmediateTracker,
+    rusteq::translate_to_rust,
+    syscalls::get_syscall_signature,
+    utils::{
+        format_bytes, Disassembly, RegisterTracker,
+        MAX_BYTES_USED_TO_READ_FOR_IMMEDIATE_STRING_REPR,
+    },
+    OutputFile,
 };
-use crate::reverse::OutputFile;
-use std::fs::File;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use indicatif::ProgressIterator;
+use solana_sbpf::{ebpf, static_analysis::Analysis};
+use std::{
+    fs::File,
+    io::{self, BufWriter, Write},
+    path::Path,
+};
 
-/// Performs the core disassembly process of the program based on a provided static analysis.
-///
-/// This function prints disassembled instructions into the output file, annotating
-/// each instruction and registering immediate values when encountered via `LD_DW_IMM`.
-///
-/// # Arguments
-///
-/// * `analysis` - The static analysis object containing instructions and metadata.
-/// * `imm_tracker_wrapped` - An optional mutable reference to an `ImmediateTracker`
-///   used to track offsets of immediate values.
-/// * `sbpf_version` - The SBPF version from the executable.
-/// * `path` - Base path where the disassembly file should be written.
-///
-/// # Returns
-///
-/// A `Result` indicating the success or failure of the disassembly file write operation.
-///
-/// # Note
-///
-/// This is a modified version of `disassemble` from `sbpf-solana`, adapted to support
-/// enhanced static analysis features.
-fn disassemble<P: AsRef<Path>>(
-    program: &[u8],
-    analysis: &mut Analysis,
-    mut imm_tracker_wrapped: Option<&mut ImmediateTracker>,
-    mut reg_tracker_wrapped: Option<&mut RegisterTracker>,
-    sbpf_version: SBPFVersion,
-    path: P,
-) -> std::io::Result<()> {
-    debug!("Disassembling...");
-    let mut disass_path = PathBuf::from(path.as_ref());
-    disass_path.push(OutputFile::Disassembly.default_filename());
-    let mut output = File::create(disass_path)?;
+/// Write the disassembly and a table of referenced ranges of the loaded
+/// read-only region. Its VM base can differ from the raw ELF file offset.
+pub(super) fn disassemble_wrapper(
+    image: &Disassembly,
+    analysis: &Analysis,
+    path: &Path,
+) -> io::Result<()> {
+    let file = File::create(path.join(OutputFile::Disassembly.default_filename()))?;
+    let mut output = BufWriter::new(file);
     let mut last_basic_block = usize::MAX;
+    let mut tracker = RegisterTracker::default();
+    let mut immediates = ImmediateTracker::new(image.rodata.len());
 
-    for (pc, insn) in analysis.instructions.iter().enumerate().progress() {
-        analysis.disassemble_label(
-            &mut output,
-            Some(insn) == analysis.instructions.first(),
-            insn.ptr,
-            &mut last_basic_block,
-        )?;
-
-        // Track immediate data from LD_DW_IMM instructions that point to .rodata section.
+    for (index, insn) in analysis.instructions.iter().enumerate().progress() {
+        analysis.disassemble_label(&mut output, index == 0, insn.ptr, &mut last_basic_block)?;
+        if analysis.cfg_nodes.contains_key(&insn.ptr) {
+            tracker = RegisterTracker::default();
+        }
         if insn.opc == ebpf::LD_DW_IMM {
-            let addr = insn.imm as u64;
-
-            if is_rodata_address(addr, sbpf_version) {
-                if let Some(ref mut imm_tracker) = imm_tracker_wrapped {
-                    imm_tracker.register_offset(addr as usize)
-                }
+            if let Some(offset) = image.offset(insn.imm as u64) {
+                immediates.register_offset(offset);
             }
         }
-
-        // next instruction lookup to gather information (like for string and their length when it uses MOV64_IMM)
-        let next_insn = analysis.instructions.get(pc + 1);
-        let mut insn_line = analysis.disassemble_instruction(insn, pc);
-
-        // `disassemble_instruction` provides a human string after the assembly instruction for most
-        // instructions, but not syscalls. Here we add a string in the same position to show which
-        // registers individual syscalls are reading.
-        if insn_line.starts_with("syscall ") {
-            // parse the disassembled output instead of looking for the CALL_IMM opcode
-            // as complicated logic has already separated syscalls from regular calls
-            if let Some(syscall_name) = insn_line.strip_prefix("syscall ").map(|s| s.trim()) {
-                if let Some(signature) = get_syscall_signature(syscall_name) {
-                    insn_line = format!("{:<48}{}", format!("syscall {}", syscall_name), signature);
-                }
+        let mut line = image.instruction(analysis, insn);
+        if let Some(signature) = line
+            .strip_prefix("syscall ")
+            .and_then(get_syscall_signature)
+        {
+            line = format!("{line:<48}{signature}");
+        }
+        let preview = image.preview(insn, analysis.instructions.get(index + 1), &mut tracker);
+        if !preview.is_empty() {
+            line.push_str(" --> ");
+            // The preview is escaped ASCII. Never truncate the instruction.
+            let limit = 2 * MAX_BYTES_USED_TO_READ_FOR_IMMEDIATE_STRING_REPR;
+            if preview.len() > limit {
+                line.push_str(&preview[..limit]);
+                line.push('…');
+            } else {
+                line.push_str(&preview);
             }
         }
-
-        // append immediate string representation if available
-        let str_repr = reg_tracker_wrapped.as_mut().map_or_else(
-            || String::new(),
-            |reg_tracker| {
-                update_string_resolution(program, insn, next_insn, reg_tracker, sbpf_version)
-            },
-        );
-
-        if !str_repr.is_empty() {
-            insn_line.push_str(" --> ");
-            insn_line.push_str(&str_repr);
-            if insn_line.len() > 2 * (MAX_BYTES_USED_TO_READ_FOR_IMMEDIATE_STRING_REPR as usize) + 1
-            {
-                insn_line.truncate(2 * (MAX_BYTES_USED_TO_READ_FOR_IMMEDIATE_STRING_REPR as usize));
-                insn_line = format!("{insn_line}…");
-            }
-        }
-
-        // add rust equivalence repr
-        if let Some(rust_eq) = translate_to_rust(insn, sbpf_version) {
-            let to_write = format!("{:<40}        {}", insn_line, rust_eq);
-            writeln!(output, "    {}", to_write)?;
+        if let Some(rust) = translate_to_rust(insn, image.version) {
+            writeln!(output, "    {line:<40}        {rust}")?;
         } else {
-            writeln!(output, "    {}", insn_line)?;
+            writeln!(output, "    {line}")?;
         }
     }
-    Ok(())
-}
+    output.flush()?;
 
-/// Wrapper function that performs disassembly and optionally generates an immediate data table.
-///
-/// The disassembly output is written to its output file. If an `ImmediateTracker` is provided,
-/// an other file is also created, listing readable representations of tracked immediate byte slices.
-///
-/// # Arguments
-///
-/// * `program` - The raw bytecode of the SBPF program.
-/// * `analysis` - The static analysis object containing instructions and metadata.
-/// * `imm_tracker_wrapped` - Optional mutable reference to an `ImmediateTracker` for tracking.
-/// * `sbpf_version` - The SBPF version from the executable.
-/// * `path` - Base path for writing output files (`disassembly.out`, `immediate_data_table.out`).
-///
-/// # Returns
-///
-/// A `Result` indicating the success or failure of the disassembly and table exports.
-pub fn disassemble_wrapper<P: AsRef<Path>>(
-    program: &[u8],
-    analysis: &mut Analysis,
-    mut imm_tracker_wrapped: Option<&mut ImmediateTracker>,
-    mut reg_tracker_wrapped: Option<&mut RegisterTracker>,
-    sbpf_version: SBPFVersion,
-    path: P,
-) -> std::io::Result<()> {
-    disassemble(
-        program,
-        analysis,
-        imm_tracker_wrapped.as_deref_mut(),
-        reg_tracker_wrapped.as_deref_mut(),
-        sbpf_version,
-        &path,
-    )?;
-    debug!("Tracking Immediates...");
-
-    let spinner = helpers::spinner::get_new_spinner(String::from("Performing binary analysis..."));
-
-    if let Some(imm_tracker) = imm_tracker_wrapped {
-        let mut table_path = PathBuf::from(path.as_ref());
-        table_path.push(OutputFile::ImmediateDataTable.default_filename());
-        let mut output = File::create(table_path)?;
-
-        // Get the base address of the .rodata region for offset calculations
-        let rodata_region_start = get_rodata_region_start(sbpf_version) as usize;
-
-        for (&start, &end) in imm_tracker.get_ranges() {
-            if !is_rodata_address(start as u64, sbpf_version)
-                || !is_rodata_address(end as u64, sbpf_version)
-            {
-                // Skip entries where addresses are not in the rodata region
-                continue;
-            }
-
-            // Convert virtual addresses to offsets into program bytecode array
-            // Safe: is_rodata_address() guarantees both are >= rodata_region_start
-            let start_idx = start - rodata_region_start;
-            let end_idx = end - rodata_region_start;
-
-            if start_idx >= end_idx || end_idx > program.len() {
-                continue;
-            }
-
-            let slice = &program[start_idx..end_idx];
-            let repr = format_bytes(slice);
-            writeln!(output, "0x{:x} (+ 0x{:x}): {}", start, start_idx, repr)?;
-        }
+    let table = File::create(path.join(OutputFile::ImmediateDataTable.default_filename()))?;
+    let mut output = BufWriter::new(table);
+    for (&start, &end) in immediates.get_ranges() {
+        let address = image.base + start as u64;
+        let repr = format_bytes(&image.rodata[start..end]);
+        writeln!(output, "{address:#x} (+ {start:#x}): {repr}")?;
     }
-
-    spinner.finish_using_style();
-    Ok(())
+    output.flush()
 }

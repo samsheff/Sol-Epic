@@ -50,12 +50,17 @@ pub fn run(command: &DecompileCmd) -> Result<()> {
         stats.unknown_operations as f64 * 100.0 / stats.total_low_operations as f64
     };
     info!(
-        "Decompiled {} functions and {} instruction handlers; unknown operations: {}/{} ({:.2}%).",
+        "Decompiled {} functions and {} instruction handlers. Unknown operations = {}/{} ({:.2}%).",
         stats.functions,
         stats.instruction_handlers,
         stats.unknown_operations,
         stats.total_low_operations,
         unknown_percent
+    );
+    info!(
+        "Validated {} instructions. ALU operations = {} ({} add64), CPI sites = {}, token transfer requests = {}, system transfer requests = {}, unresolved calls = {}, unknown syscalls = {}.",
+        stats.total_low_operations, stats.arithmetic, stats.add64, stats.cpi_calls, stats.token_transfers,
+        stats.system_transfers, stats.unresolved_calls, stats.unknown_syscalls,
     );
     Ok(())
 }

@@ -4,9 +4,15 @@ use solana_sbpf::program::SBPFVersion;
 /// Return the Rust equivalent of an SBPF instruction if available
 pub fn translate_to_rust(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<String> {
     // Handle version-specific opcodes (conflicts and version-exclusive instructions)
-    let versioned = if sbpf_version >= SBPFVersion::V2 {
+    if insn.opc & 0x07 == ebpf::BPF_JMP32
+        && !sbpf_version.enable_pqr()
+        && !sbpf_version.enable_jmp32()
+    {
+        return None;
+    }
+    let versioned = if sbpf_version.enable_pqr() {
         match insn.opc {
-            // V2+ arithmetic opcodes that were jump instructions in V1
+            // V2 arithmetic opcodes that overlap with V3 jumps
             ebpf::UDIV32_IMM => udiv32_imm(insn),
             ebpf::UDIV32_REG => udiv32_reg(insn),
             ebpf::UREM32_IMM => urem32_imm(insn),
@@ -18,7 +24,7 @@ pub fn translate_to_rust(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option
             ebpf::LMUL32_IMM => lmul32_imm(insn),
             ebpf::LMUL32_REG => lmul32_reg(insn),
 
-            // V2+ only extended arithmetic (did not exist in V1)
+            // V2 extended arithmetic
             ebpf::HOR64_IMM => hor64_imm(insn),
             ebpf::UHMUL64_IMM => uhmul64_imm(insn),
             ebpf::UHMUL64_REG => uhmul64_reg(insn),
@@ -40,7 +46,7 @@ pub fn translate_to_rust(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option
         }
     } else {
         match insn.opc {
-            // V1-only 32-bit arithmetic (deprecated in V2+)
+            // Legacy arithmetic, also used in V3 and later
             ebpf::MUL32_IMM => mul32_imm(insn),
             ebpf::MUL32_REG => mul32_reg(insn),
             ebpf::DIV32_IMM => div32_imm(insn),
@@ -49,7 +55,7 @@ pub fn translate_to_rust(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option
             ebpf::MOD32_REG => mod32_reg(insn),
             ebpf::NEG32 => neg32(insn),
 
-            // V1-only 64-bit arithmetic (deprecated in V2+)
+            // 64-bit arithmetic
             ebpf::MUL64_IMM => mul64_imm(insn),
             ebpf::MUL64_REG => mul64_reg(insn),
             ebpf::DIV64_IMM => div64_imm(insn),
@@ -58,10 +64,10 @@ pub fn translate_to_rust(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option
             ebpf::MOD64_REG => mod64_reg(insn),
             ebpf::NEG64 => neg64(insn),
 
-            // V1-only endianness conversion (LE instruction deprecated in V2+)
+            // Little-endian conversion
             ebpf::LE => le(insn),
 
-            // V1-only jump instructions (conflict with V2+ arithmetic)
+            // V3+ jump instructions (conflict with V2 arithmetic)
             ebpf::JGE32_IMM => jge32_imm(insn),
             ebpf::JGE32_REG => jge32_reg(insn),
             ebpf::JLE32_IMM => jle32_imm(insn),
@@ -95,7 +101,7 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
         ebpf::ADD32_REG => add32_reg(insn, sbpf_version),
         ebpf::SUB32_IMM => sub32_imm(insn, sbpf_version),
         ebpf::SUB32_REG => sub32_reg(insn, sbpf_version),
-        // Note: MUL32, DIV32, MOD32, NEG32 are V1-only (handled in version-specific block)
+        // Note: MUL32, DIV32, MOD32, NEG32 are version-specific (handled in version-specific block)
         ebpf::OR32_IMM => or32_imm(insn),
         ebpf::OR32_REG => or32_reg(insn),
         ebpf::AND32_IMM => and32_imm(insn),
@@ -110,7 +116,7 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
         ebpf::ARSH32_REG => arsh32_reg(insn),
         ebpf::MOV32_IMM => mov32_imm(insn),
         ebpf::MOV32_REG => mov32_reg(insn, sbpf_version),
-        // Note: LE is V1-only (handled in version-specific block)
+        // Note: LE is version-specific (handled in version-specific block)
         ebpf::BE => be(insn),
 
         // === 64-bit Arithmetic and Logic ===
@@ -118,7 +124,7 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
         ebpf::ADD64_REG => add64_reg(insn),
         ebpf::SUB64_IMM => sub64_imm(insn, sbpf_version),
         ebpf::SUB64_REG => sub64_reg(insn),
-        // Note: MUL64, DIV64, MOD64, NEG64 are V1-only (handled in version-specific block)
+        // Note: MUL64, DIV64, MOD64, NEG64 are version-specific (handled in version-specific block)
         ebpf::OR64_IMM => or64_imm(insn),
         ebpf::OR64_REG => or64_reg(insn),
         ebpf::AND64_IMM => and64_imm(insn),
@@ -135,9 +141,11 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
         ebpf::MOV64_REG => mov64_reg(insn),
 
         // === Load/Store ===
-        ebpf::LD_DW_IMM => ld_dw_imm(insn, sbpf_version),
+        ebpf::LD_DW_IMM if !sbpf_version.disable_lddw() => {
+            format!("r{} = {:#x}_u64", insn.dst, insn.imm as u64)
+        }
 
-        // === 32-bit Jump Instructions (valid in both V1 and V2+) ===
+        // === 32-bit Jump Instructions ===
         ebpf::JA => ja(insn),
         ebpf::JEQ32_IMM => jeq32_imm(insn),
         ebpf::JEQ32_REG => jeq32_reg(insn),
@@ -146,7 +154,7 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
         ebpf::JLT32_IMM => jlt32_imm(insn),
         ebpf::JLT32_REG => jlt32_reg(insn),
 
-        // === 64-bit Jump Instructions (valid in both V1 and V2+) ===
+        // === 64-bit Jump Instructions ===
         ebpf::JEQ64_IMM => jeq64_imm(insn),
         ebpf::JEQ64_REG => jeq64_reg(insn),
         ebpf::JGT64_IMM => jgt64_imm(insn),
@@ -179,8 +187,8 @@ fn translate_common(insn: &ebpf::Insn, sbpf_version: SBPFVersion) -> Option<Stri
 
 fn add32_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
     format!(
-        "r{d} += {i}    ///  r{d} = (r{d} as u32).wrapping_add({i}) as {}",
-        if sbpf_version < SBPFVersion::V2 {
+        "r{d} += {i}    ///  r{d} = (r{d} as u32).wrapping_add({i} as u32) as {}",
+        if !sbpf_version.explicit_sign_extension_of_results() {
             "i32 as i64 as u64"
         } else {
             "u64"
@@ -193,7 +201,7 @@ fn add32_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
 fn add32_reg(insn: &Insn, sbpf_version: SBPFVersion) -> String {
     format!(
         "r{d} += r{s}   ///  r{d} = (r{d} as u32).wrapping_add(r{s} as u32) as {}",
-        if sbpf_version < SBPFVersion::V2 {
+        if !sbpf_version.explicit_sign_extension_of_results() {
             "i32 as i64 as u64"
         } else {
             "u64"
@@ -204,8 +212,8 @@ fn add32_reg(insn: &Insn, sbpf_version: SBPFVersion) -> String {
 }
 
 fn sub32_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
-    if sbpf_version < SBPFVersion::V2 {
-        // V0 and V1: dst = dst - imm (normal subtraction order)
+    if !sbpf_version.swap_sub_reg_imm_operands() {
+        // All except V2: dst = dst - imm (normal subtraction order)
         // Sign-extends: negative results set upper 32 bits to 0xFFFFFFFF
         format!(
             "r{d} = r{d} - {i}   ///  r{d} = (r{d} as i32).wrapping_sub({i}_i32) as i64 as u64",
@@ -213,7 +221,7 @@ fn sub32_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
             i = insn.imm
         )
     } else {
-        // V2+: dst = imm - dst (operands swapped per SIMD-0174)
+        // V2: dst = imm - dst (operands swapped per SIMD-0174)
         // Zero-extends: upper 32 bits always 0
         format!(
             "r{d} = {i} - r{d}   ///  r{d} = ({i}_i32).wrapping_sub(r{d} as i32) as u32 as u64",
@@ -226,7 +234,7 @@ fn sub32_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
 fn sub32_reg(insn: &Insn, sbpf_version: SBPFVersion) -> String {
     format!(
         "r{d} -= r{s}   ///  r{d} = (r{d} as u32).wrapping_sub(r{s} as u32) as {}",
-        if sbpf_version < SBPFVersion::V2 {
+        if !sbpf_version.explicit_sign_extension_of_results() {
             "i32 as i64 as u64"
         } else {
             "u64"
@@ -254,7 +262,7 @@ fn mul32_reg(insn: &Insn) -> String {
 
 fn div32_imm(insn: &Insn) -> String {
     format!(
-        "r{d} /= {i}   ///  r{d} = ((r{d} as u32) / {i}) as u64",
+        "r{d} /= {i}   ///  r{d} = ((r{d} as u32) / ({i} as u32)) as u64",
         d = insn.dst,
         i = insn.imm
     )
@@ -270,7 +278,7 @@ fn div32_reg(insn: &Insn) -> String {
 
 fn mod32_imm(insn: &Insn) -> String {
     format!(
-        "r{d} %= {i}   ///  r{d} = ((r{d} as u32) % {i}) as u64",
+        "r{d} %= {i}   ///  r{d} = ((r{d} as u32) % ({i} as u32)) as u64",
         d = insn.dst,
         i = insn.imm
     )
@@ -388,13 +396,13 @@ fn neg32(insn: &Insn) -> String {
 }
 
 fn mov32_imm(insn: &Insn) -> String {
-    format!("r{d} = {i} as u64", d = insn.dst, i = insn.imm)
+    format!("r{d} = {i} as u32 as u64", d = insn.dst, i = insn.imm)
 }
 
 fn mov32_reg(insn: &Insn, sbpf_version: SBPFVersion) -> String {
     format!(
         "r{d} = r{s} as {}",
-        if sbpf_version < SBPFVersion::V2 {
+        if !sbpf_version.explicit_sign_extension_of_results() {
             "u32 as u64"
         } else {
             "i32 as i64 as u64"
@@ -405,7 +413,11 @@ fn mov32_reg(insn: &Insn, sbpf_version: SBPFVersion) -> String {
 }
 
 fn le(insn: &Insn) -> String {
-    format!("r{d} = r{d} as u32 as u64", d = insn.dst)
+    format!(
+        "r{d} = (r{d} as u{bits}).to_le() as u64",
+        d = insn.dst,
+        bits = insn.imm
+    )
 }
 
 fn be(insn: &Insn) -> String {
@@ -432,15 +444,15 @@ fn add64_reg(insn: &Insn) -> String {
 }
 
 fn sub64_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
-    if sbpf_version < SBPFVersion::V2 {
-        // V0 and V1: dst = dst - imm (normal subtraction order)
+    if !sbpf_version.swap_sub_reg_imm_operands() {
+        // All except V2: dst = dst - imm (normal subtraction order)
         format!(
             "r{d} -= {i}   ///  r{d} = r{d}.wrapping_sub({i}_i32 as i64 as u64)",
             d = insn.dst,
             i = insn.imm
         )
     } else {
-        // V2+: dst = imm - dst (operands swapped per SIMD-0174)
+        // V2: dst = imm - dst (operands swapped per SIMD-0174)
         format!(
             "r{d} = {i} - r{d}   ///  r{d} = ({i}_i32 as i64 as u64).wrapping_sub(r{d})",
             d = insn.dst,
@@ -641,7 +653,7 @@ fn uhmul64_reg(insn: &Insn) -> String {
 
 fn udiv32_imm(insn: &Insn) -> String {
     format!(
-        "r{d} = ((r{d} as u32) / {i}) as u64",
+        "r{d} = ((r{d} as u32) / ({i} as u32)) as u64",
         d = insn.dst,
         i = insn.imm
     )
@@ -669,7 +681,7 @@ fn udiv64_reg(insn: &Insn) -> String {
 
 fn urem32_imm(insn: &Insn) -> String {
     format!(
-        "r{d} = ((r{d} as u32) % {i}) as u64",
+        "r{d} = ((r{d} as u32) % ({i} as u32)) as u64",
         d = insn.dst,
         i = insn.imm
     )
@@ -734,7 +746,7 @@ fn shmul64_imm(insn: &Insn) -> String {
 
 fn shmul64_reg(insn: &Insn) -> String {
     format!(
-        "r{d} = (r{d} * r{s}) >> 64   ///  r{d} = (r{d} as i128).wrapping_mul(r{s} as i64 as i128).wrapping_shr(64) as i64 as u64",
+        "r{d} = (r{d} * r{s}) >> 64   ///  r{d} = (r{d} as i64 as i128).wrapping_mul(r{s} as i64 as i128).wrapping_shr(64) as i64 as u64",
         d = insn.dst, s = insn.src
     )
 }
@@ -801,14 +813,6 @@ fn srem64_reg(insn: &Insn) -> String {
         d = insn.dst,
         s = insn.src
     )
-}
-
-fn ld_dw_imm(insn: &Insn, sbpf_version: SBPFVersion) -> String {
-    if sbpf_version < SBPFVersion::V2 {
-        format!("r{d} load str located at {i}", d = insn.dst, i = insn.imm)
-    } else {
-        format!("r{d} = {i} as u64", d = insn.dst, i = insn.imm)
-    }
 }
 
 fn ja(insn: &Insn) -> String {

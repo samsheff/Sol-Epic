@@ -1,7 +1,8 @@
 # `reverse` Command
 
 The `reverse` command performs static reverse engineering on compiled Solana eBPF bytecode (`.so` files).  
-It supports disassembly, control flow graph (CFG) generation, and immediate data inspection.
+It supports disassembly, control flow graph (CFG) generation, and immediate data inspection. For semantic IR and handler summaries, use [`decompile`](decompile.md).
+Check the exit status before reading the output files. A load, analysis or write error returns a nonzero status.
 
 ---
 
@@ -47,7 +48,7 @@ cargo run -- reverse \
 Depending on the selected mode and options, the following files may be generated in `--out-dir`:
 
 * `disassembly.out`: Human-readable disassembly of eBPF instructions
-* `immediate_data_table.out`: Table of `.rodata` strings and constants
+* `immediate_data_table.out`: Candidate ranges in the loaded read-only region
 * `cfg.dot`: Full control flow graph
 
 You can visualize `.dot` files using tools like:

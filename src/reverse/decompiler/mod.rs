@@ -1,8 +1,11 @@
+pub mod cpi;
 pub mod dataflow;
 pub mod low_ir;
 pub mod recognizers;
 pub mod render;
 pub mod semantic;
+pub mod summary;
+mod validation;
 
 use self::{
     dataflow::normalize_program,
@@ -10,13 +13,12 @@ use self::{
     render::render_pseudocode,
     semantic::{build_semantic_ir, SemanticProgram},
 };
-use crate::reverse::{load_executable, OutputFile};
+use crate::reverse::{analyze_executable, load_executable, OutputFile};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use solana_sbpf::static_analysis::Analysis;
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Write},
     path::Path,
 };
 
@@ -26,6 +28,13 @@ pub struct DecompilationStats {
     pub instruction_handlers: usize,
     pub total_low_operations: usize,
     pub unknown_operations: usize,
+    pub arithmetic: usize,
+    pub add64: usize,
+    pub cpi_calls: usize,
+    pub token_transfers: usize,
+    pub system_transfers: usize,
+    pub unresolved_calls: usize,
+    pub unknown_syscalls: usize,
 }
 
 pub fn decompile_program(
@@ -40,13 +49,13 @@ pub fn decompile_program(
         )
     })?;
     let executable = load_executable(target_bytecode.as_ref(), labeling)?;
-    let analysis = Analysis::from_executable(&executable)
-        .map_err(|error| anyhow::anyhow!("failed to analyze executable: {error:?}"))?;
+    let analysis = analyze_executable(&executable)?;
     let mut low_ir = build_low_ir(&executable, &analysis);
     normalize_program(&mut low_ir);
 
     let ro_region = executable.get_ro_region();
     let semantic_ir = build_semantic_ir(&low_ir, executable.get_ro_section(), ro_region.vm_addr);
+    validation::validate_coverage(&analysis, &low_ir, &semantic_ir)?;
     write_json(
         out_dir.as_ref().join(OutputFile::LowIr.default_filename()),
         &low_ir,
@@ -79,8 +88,12 @@ pub fn decompile_program(
 fn write_json(path: impl AsRef<Path>, value: &impl Serialize) -> Result<()> {
     let output = File::create(path.as_ref())
         .with_context(|| format!("failed to create {}", path.as_ref().display()))?;
-    serde_json::to_writer_pretty(output, value)
-        .with_context(|| format!("failed to serialize {}", path.as_ref().display()))
+    let mut output = BufWriter::new(output);
+    serde_json::to_writer_pretty(&mut output, value)
+        .with_context(|| format!("failed to serialize {}", path.as_ref().display()))?;
+    output
+        .flush()
+        .with_context(|| format!("failed to flush {}", path.as_ref().display()))
 }
 
 fn stats(program: &SemanticProgram) -> DecompilationStats {
@@ -93,51 +106,20 @@ fn stats(program: &SemanticProgram) -> DecompilationStats {
             .sum(),
         total_low_operations: program.total_low_operations,
         unknown_operations: program.unknown_operations,
+        arithmetic: program.counts.arithmetic,
+        add64: program
+            .counts
+            .by_mnemonic
+            .get("add64")
+            .copied()
+            .unwrap_or_default(),
+        cpi_calls: program.counts.cpi_calls,
+        token_transfers: program.counts.token_transfers,
+        system_transfers: program.counts.system_transfers,
+        unresolved_calls: program.counts.unresolved_calls,
+        unknown_syscalls: program.counts.unknown_syscalls,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn decompiles_native_fixture_end_to_end() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so");
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let out_dir = std::env::temp_dir().join(format!(
-            "sol-azy-decompiler-test-{}-{unique}",
-            std::process::id()
-        ));
-
-        let stats = decompile_program(&fixture, &out_dir, true).unwrap();
-        assert_eq!(stats.unknown_operations, 0);
-        assert!(stats.functions > 1);
-        for output in [
-            OutputFile::Decompiled,
-            OutputFile::SemanticIr,
-            OutputFile::LowIr,
-            OutputFile::Functions,
-        ] {
-            assert!(out_dir.join(output.default_filename()).is_file());
-        }
-        let pseudocode = fs::read_to_string(out_dir.join("decompiled.txt")).unwrap();
-        assert!(pseudocode.contains("parse_program_input(program_input)"));
-        assert!(pseudocode.contains("instruction_data.length"));
-        assert!(pseudocode.contains("1337"));
-        assert!(pseudocode.contains("You win!"));
-        let semantic: SemanticProgram =
-            serde_json::from_reader(File::open(out_dir.join("semantic_ir.json")).unwrap()).unwrap();
-        assert_eq!(
-            semantic.schema_version,
-            semantic::SEMANTIC_IR_SCHEMA_VERSION
-        );
-        assert_eq!(semantic.unknown_operations, 0);
-
-        fs::remove_dir_all(out_dir).unwrap();
-    }
-}
+mod tests;

@@ -17,7 +17,8 @@ This tooling is especially useful for:
 - **Control Flow Graph**: Generates `.dot` files representing program structure
 - **Immediate Tracker**: Resolves strings or data loaded from `.rodata`
 
-Each of these features is accessible through the [`reverse`](../cli/reverse.md) CLI command.
+Use [`reverse`](cli/reverse.md) for these three views. Use [`decompile`](cli/decompile.md)
+for semantic IR, pseudocode and per-handler summaries of arithmetic, call paths and CPI requests.
 
 ---
 

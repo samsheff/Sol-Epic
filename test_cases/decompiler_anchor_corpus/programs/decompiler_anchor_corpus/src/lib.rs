@@ -74,6 +74,32 @@ pub mod decompiler_anchor_corpus {
         )
     }
 
+    pub fn send_tokens(ctx: Context<SendTokens>, amount: u64) -> Result<()> {
+        let accounts = anchor_spl::token::TransferChecked {
+            from: ctx.accounts.source.to_account_info(),
+            mint: ctx.accounts.mint.to_account_info(),
+            to: ctx.accounts.destination.to_account_info(),
+            authority: ctx.accounts.authority.to_account_info(),
+        };
+        anchor_spl::token::transfer_checked(
+            CpiContext::new(ctx.accounts.token_program.to_account_info(), accounts),
+            amount,
+            ctx.accounts.mint.decimals,
+        )
+    }
+
+    pub fn move_tokens(ctx: Context<SendTokens>, amount: u64) -> Result<()> {
+        let accounts = anchor_spl::token::Transfer {
+            from: ctx.accounts.source.to_account_info(),
+            to: ctx.accounts.destination.to_account_info(),
+            authority: ctx.accounts.authority.to_account_info(),
+        };
+        anchor_spl::token::transfer(
+            CpiContext::new(ctx.accounts.token_program.to_account_info(), accounts),
+            amount,
+        )
+    }
+
     pub fn read_zero_copy(ctx: Context<ReadZeroCopy>) -> Result<()> {
         let fast = ctx.accounts.fast.load()?;
         require!(fast.enabled != 0, CorpusError::Disabled);
@@ -161,6 +187,17 @@ pub struct TransferFromPda<'info> {
     #[account(mut)]
     pub recipient: SystemAccount<'info>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SendTokens<'info> {
+    #[account(mut, token::mint = mint, token::authority = authority)]
+    pub source: Account<'info, anchor_spl::token::TokenAccount>,
+    #[account(mut, token::mint = mint)]
+    pub destination: Account<'info, anchor_spl::token::TokenAccount>,
+    pub mint: Account<'info, anchor_spl::token::Mint>,
+    pub authority: Signer<'info>,
+    pub token_program: Program<'info, anchor_spl::token::Token>,
 }
 
 #[derive(Accounts)]

@@ -8,6 +8,7 @@
   - [SAST](cli/sast.md)
   - [Fetcher](cli/fetcher.md)
   - [Reverse](cli/reverse.md)
+  - [Decompile](cli/decompile.md)
   - [Ast utils](cli/ast_utils.md)
 - [Recap](recap_module.md)
   - [Columns](./recap/columns.md)

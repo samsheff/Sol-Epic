@@ -23,142 +23,106 @@ declare_builtin_function!(
     }
 );
 
-/// Solana syscall names that we registered with the loader for better disassembly.
+/// Solana syscall names and the number of ABI argument registers they read.
+/// Keep the loader, disassembler and low IR on the same table.
 #[rustfmt::skip]
-const SYSCALL_NAMES: &[&str] = &[
+const SYSCALLS: &[(&str, u8)] = &[
     // Terminal syscalls
-    "abort",
-    "sol_panic_",
+    ("abort", 0),
+    ("sol_panic_", 4),
 
     // Logging
-    "sol_log_",
-    "sol_log_64_",
-    "sol_log_compute_units_",
-    "sol_log_pubkey",
-    "sol_log_data",
+    ("sol_log_", 2),
+    ("sol_log_64_", 5),
+    ("sol_log_compute_units_", 0),
+    ("sol_log_pubkey", 1),
+    ("sol_log_data", 2),
 
     // Memory
-    "sol_memcpy_",
-    "sol_memmove_",
-    "sol_memset_",
-    "sol_memcmp_",
+    ("sol_memcpy_", 3),
+    ("sol_memmove_", 3),
+    ("sol_memset_", 3),
+    ("sol_memcmp_", 4),
 
     // Sysvars (Legacy & Unified)
-    "sol_get_sysvar",
-    "sol_get_clock_sysvar",
-    "sol_get_epoch_schedule_sysvar",
-    "sol_get_epoch_stake",
-    "sol_get_fees_sysvar",
-    "sol_get_last_restart_slot",
-    "sol_get_rent_sysvar",
+    ("sol_get_sysvar", 4),
+    ("sol_get_clock_sysvar", 1),
+    ("sol_get_epoch_schedule_sysvar", 1),
+    ("sol_get_epoch_stake", 1),
+    ("sol_get_fees_sysvar", 1),
+    ("sol_get_epoch_rewards_sysvar", 1),
+    ("sol_get_leader", 1),
+    ("sol_get_last_restart_slot", 1),
+    ("sol_get_rent_sysvar", 1),
 
     // Runtime Info
-    "sol_get_stack_height",
-    "sol_remaining_compute_units",
-    "sol_get_processed_sibling_instruction",
+    ("sol_get_stack_height", 0),
+    ("sol_remaining_compute_units", 0),
+    ("sol_get_processed_sibling_instruction", 5),
 
     // Crypto & Math
-    "sol_sha256",
-    "sol_keccak256",
-    "sol_blake3",
-    "sol_poseidon",
-    "sol_big_mod_exp",
-    "sol_secp256k1_recover",
-    "sol_curve_validate_point",
-    "sol_curve_group_op",
-    "sol_alt_bn128_compression",
-    "sol_alt_bn128_group_op",
+    ("sol_sha256", 3),
+    ("sol_sha512", 3),
+    ("sol_keccak_p1600", 2),
+    ("sol_keccak256", 3),
+    ("sol_blake3", 3),
+    ("sol_poseidon", 5),
+    ("sol_big_mod_exp", 2),
+    ("sol_secp256k1_recover", 4),
+    ("sol_curve_validate_point", 3),
+    ("sol_curve_group_op", 5),
+    ("sol_curve_multiscalar_mul", 5),
+    ("sol_curve_pairing_map", 5),
+    ("sol_curve_decompress", 3),
+    ("sol_alt_bn128_compression", 4),
+    ("sol_alt_bn128_group_op", 4),
 
     // CPI & PDAs
-    "sol_invoke_signed_c",
-    "sol_invoke_signed_rust",
-    "sol_set_return_data",
-    "sol_get_return_data",
-    "sol_create_program_address",
-    "sol_try_find_program_address",
+    ("sol_invoke_signed_c", 5),
+    ("sol_invoke_signed_rust", 5),
+    ("sol_set_return_data", 2),
+    ("sol_get_return_data", 3),
+    ("sol_create_program_address", 4),
+    ("sol_try_find_program_address", 5),
 
     // Deprecated
-    "sol_alloc_free_",
+    ("sol_alloc_free_", 2),
 ];
 
 /// Register all Solana syscalls as stubs on an existing loader.
 pub(crate) fn register_solana_syscalls(
     loader: &mut BuiltinProgram<TestContextObject>,
 ) -> Result<(), EbpfError> {
-    for &name in SYSCALL_NAMES {
+    for &(name, _) in SYSCALLS {
         loader.register_function(name, SyscallStub::vm)?;
     }
     Ok(())
 }
 
-/// Syscall signatures mapping syscall names to their human-readable calling convention.
-/// Linear lookup is likely faster than a HashMap for this small dataset.
-#[rustfmt::skip]
-const SYSCALL_SIGNATURES: &[(&str, &str)] = &[
-    // --- TERMINAL SYSCALLS ---
-    ("abort", "abort()"),
-    ("sol_panic_", "sol_panic_(r1, r2, r3)"),
-
-    // --- LOGGING ---
-    ("sol_log_", "r0 = sol_log_(r1, r2)"),
-    ("sol_log_64_", "r0 = sol_log_64_(r1, r2, r3, r4, r5)"),
-    ("sol_log_compute_units_", "r0 = sol_log_compute_units_()"),
-    ("sol_log_pubkey", "r0 = sol_log_pubkey(r1)"),
-    ("sol_log_data", "r0 = sol_log_data(r1, r2)"),
-
-    // --- MEMORY ---
-    ("sol_memcpy_", "r0 = sol_memcpy_(r1, r2, r3)"),
-    ("sol_memmove_", "r0 = sol_memmove_(r1, r2, r3)"),
-    ("sol_memset_", "r0 = sol_memset_(r1, r2, r3)"),
-    ("sol_memcmp_", "r0 = sol_memcmp_(r1, r2, r3, r4)"),
-
-    // --- SYSVARS & RUNTIME ---
-    ("sol_get_sysvar", "r0 = sol_get_sysvar(r1, r2, r3, r4)"),
-    ("sol_get_clock_sysvar", "r0 = sol_get_clock_sysvar(r1)"),
-    ("sol_get_rent_sysvar", "r0 = sol_get_rent_sysvar(r1)"),
-    ("sol_get_epoch_stake", "r0 = sol_get_epoch_stake(r1)"),
-    ("sol_get_fees_sysvar", "r0 = sol_get_fees_sysvar(r1)"),
-    ("sol_get_last_restart_slot", "r0 = sol_get_last_restart_slot(r1)"),
-    ("sol_get_epoch_schedule_sysvar", "r0 = sol_get_epoch_schedule_sysvar(r1)"),
-    ("sol_get_stack_height", "r0 = sol_get_stack_height()"),
-    ("sol_remaining_compute_units", "r0 = sol_remaining_compute_units()"),
-    ("sol_get_processed_sibling_instruction", "r0 = sol_get_processed_sibling_instruction(r1, r2, r3)"),
-
-    // --- CRYPTO & MATH ---
-    ("sol_sha256", "r0 = sol_sha256(r1, r2, r3)"),
-    ("sol_keccak256", "r0 = sol_keccak256(r1, r2, r3)"),
-    ("sol_blake3", "r0 = sol_blake3(r1, r2, r3)"),
-    ("sol_poseidon", "r0 = sol_poseidon(r1, r2, r3, r4)"),
-    ("sol_big_mod_exp", "r0 = sol_big_mod_exp(r1, r2, r3)"),
-    ("sol_secp256k1_recover", "r0 = sol_secp256k1_recover(r1, r2, r3, r4)"),
-    ("sol_curve_validate_point", "r0 = sol_curve_validate_point(r1, r2, r3)"),
-    ("sol_curve_group_op", "r0 = sol_curve_group_op(r1, r2, r3, r4)"),
-    ("sol_alt_bn128_compression", "r0 = sol_alt_bn128_compression(r1, r2, r3)"),
-    ("sol_alt_bn128_group_op", "r0 = sol_alt_bn128_group_op(r1, r2, r3, r4)"),
-
-    // --- CPI & PDAs ---
-    ("sol_invoke_signed_c", "r0 = sol_invoke_signed_c(r1, r2, r3, r4, r5)"),
-    ("sol_invoke_signed_rust", "r0 = sol_invoke_signed_rust(r1, r2, r3, r4, r5)"),
-    ("sol_set_return_data", "r0 = sol_set_return_data(r1, r2)"),
-    ("sol_get_return_data", "r0 = sol_get_return_data(r1, r2, r3)"),
-    ("sol_create_program_address", "r0 = sol_create_program_address(r1, r2, r3, r4)"),
-    ("sol_try_find_program_address", "r0 = sol_try_find_program_address(r1, r2, r3, r4, r5)"),
-
-    // --- DEPRECATED ---
-    ("sol_alloc_free_", "r0 = sol_alloc_free_(r1, r2)"),
-];
-
-pub(crate) fn get_syscall_signature(name: &str) -> Option<&'static str> {
-    SYSCALL_SIGNATURES
+pub(crate) fn syscall_arity(name: &str) -> Option<u8> {
+    SYSCALLS
         .iter()
-        .find(|(syscall_name, _)| *syscall_name == name)
-        .map(|(_, sig)| *sig)
+        .find(|(key, _)| *key == name)
+        .map(|(_, arity)| *arity)
+}
+
+pub(crate) fn is_terminal(name: &str) -> bool {
+    matches!(name, "abort" | "sol_panic_")
+}
+
+pub(crate) fn get_syscall_signature(name: &str) -> Option<String> {
+    let args = (1..=syscall_arity(name)?)
+        .map(|n| format!("r{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = if is_terminal(name) { "" } else { "r0 = " };
+    Some(format!("{prefix}{name}({args})"))
 }
 
 pub(crate) fn resolve_syscall_name(hash: u32) -> Option<&'static str> {
-    SYSCALL_NAMES
+    SYSCALLS
         .iter()
-        .copied()
+        .map(|(name, _)| *name)
         .find(|name| ebpf::hash_symbol_name(name.as_bytes()) == hash)
 }
 
@@ -167,17 +131,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_registered_names_match_signature_names() {
-        let mut names_sorted: Vec<&str> = SYSCALL_NAMES.to_vec(); // registered names
-        names_sorted.sort();
-
-        let mut signature_names_sorted: Vec<&str> =
-            SYSCALL_SIGNATURES.iter().map(|(name, _)| *name).collect();
-        signature_names_sorted.sort();
-
+    fn registered_syscalls_round_trip() {
+        for &(name, arity) in SYSCALLS {
+            assert!(arity <= 5);
+            assert_eq!(
+                resolve_syscall_name(ebpf::hash_symbol_name(name.as_bytes())),
+                Some(name)
+            );
+        }
         assert_eq!(
-            names_sorted, signature_names_sorted,
-            "SYSCALL_NAMES and SYSCALL_SIGNATURES contain different sets of syscalls"
+            get_syscall_signature("sol_log_").as_deref(),
+            Some("r0 = sol_log_(r1, r2)")
         );
+        assert_eq!(get_syscall_signature("abort").as_deref(), Some("abort()"));
     }
 }

@@ -1,21 +1,27 @@
 use super::low_ir::{
-    AddressRange, CallTarget, ComparisonOperator, Expression, LowFunction, LowOperation,
-    LowProgram, MemoryWidth, Register,
+    AddressRange, BinaryOperator, CallTarget, ComparisonOperator, Expression, LowFunction,
+    LowInstruction, LowOperation, LowProgram, MemoryWidth, Register, UnaryOperator, ValueLocation,
 };
 use super::recognizers::{
-    default_recognizers, program_input_layouts, Recognition, RecognizerContext,
+    default_recognizers, lift_syscall, program_input_layouts, Recognition, RecognizerContext,
 };
+use super::summary::{summarize, FunctionEffects, HandlerEffects, OperationCounts};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SEMANTIC_IR_SCHEMA_VERSION: u32 = 1;
+pub const SEMANTIC_IR_SCHEMA_VERSION: u32 = 2;
 pub const ACCOUNT_INFO_SIZE: i64 = 48;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AccountReference {
-    Input { index: usize },
-    FunctionArgument { register: Register },
+    Input {
+        index: usize,
+    },
+    FunctionArgument {
+        function_pc: usize,
+        register: Register,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -49,7 +55,6 @@ pub enum SemanticExpression {
     },
     Rodata {
         address: u64,
-        string: Option<String>,
     },
     ProgramInput,
     ProgramId,
@@ -90,10 +95,17 @@ pub enum SemanticExpression {
         signed: bool,
     },
     Load {
+        /// Reference the original read, even if memory has changed since.
+        pc: usize,
         address: Box<SemanticExpression>,
         width: MemoryWidth,
     },
+    Definition {
+        pc: usize,
+        register: Register,
+    },
     CallResult {
+        pc: usize,
         vm_address: u64,
     },
     Phi {
@@ -122,8 +134,18 @@ pub enum AccountConstraint {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SemanticOperation {
+pub enum AnnotationKind {
+    CpiRequest {
+        request: Box<super::summary::Invocation>,
+    },
     ParseProgramInput,
+    /// Anchor reserves these dispatch cases. Their match arms may be
+    /// inlined, disabled, or call a generic error constructor.
+    FrameworkDispatch {
+        discriminator: Vec<u8>,
+        name: String,
+        match_block: usize,
+    },
     InstructionDispatch {
         discriminator: Vec<u8>,
         discriminator_length: u8,
@@ -136,7 +158,87 @@ pub enum SemanticOperation {
         expected: Option<SemanticExpression>,
         error: Option<u64>,
     },
+    AnchorError {
+        code: u64,
+        name: String,
+        source: Option<SourceLocation>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ArithmeticOperator {
+    Binary(BinaryOperator),
+    Unary(UnaryOperator),
+}
+
+impl ArithmeticOperator {
+    pub(super) fn name(self) -> &'static str {
+        use ArithmeticOperator::*;
+        match self {
+            Binary(BinaryOperator::Add) => "add",
+            Binary(BinaryOperator::Subtract) => "sub",
+            Binary(BinaryOperator::Multiply) => "mul",
+            Binary(BinaryOperator::UnsignedMultiplyHigh) => "uhmul",
+            Binary(BinaryOperator::SignedMultiplyHigh) => "shmul",
+            Binary(BinaryOperator::Divide) => "div",
+            Binary(BinaryOperator::SignedDivide) => "sdiv",
+            Binary(BinaryOperator::Modulo) => "mod",
+            Binary(BinaryOperator::SignedModulo) => "srem",
+            Binary(BinaryOperator::BitAnd) => "and",
+            Binary(BinaryOperator::BitOr) => "or",
+            Binary(BinaryOperator::HighOr) => "hor",
+            Binary(BinaryOperator::BitXor) => "xor",
+            Binary(BinaryOperator::ShiftLeft) => "lsh",
+            Binary(BinaryOperator::ShiftRight) => "rsh",
+            Binary(BinaryOperator::ArithmeticShiftRight) => "arsh",
+            Unary(UnaryOperator::Negate) => "neg",
+            Unary(UnaryOperator::ByteSwap) => "be",
+            Unary(UnaryOperator::LittleEndian) => "le",
+        }
+    }
+
+    pub(super) fn mnemonic(self, width: u8, version: &str) -> String {
+        let prefix = match (version, self) {
+            ("V2", Self::Binary(BinaryOperator::Multiply)) => "lmul",
+            ("V2", Self::Binary(BinaryOperator::Divide)) => "udiv",
+            ("V2", Self::Binary(BinaryOperator::Modulo)) => "urem",
+            _ => self.name(),
+        };
+        format!("{prefix}{width}")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SemanticOperation {
+    /// The operands come from the decoded instruction, even if propagation
+    /// folded the result, replaced it by an address or simplified a cast.
+    Arithmetic {
+        destination: Register,
+        operator: ArithmeticOperator,
+        width: u8,
+        operands: Vec<Expression>,
+        result: SemanticExpression,
+    },
+    Assign {
+        destination: Register,
+        value: SemanticExpression,
+    },
+    Load {
+        destination: Register,
+        address: SemanticExpression,
+        width: MemoryWidth,
+        value: SemanticExpression,
+    },
     Log {
+        name: String,
         message: Option<String>,
         arguments: Vec<SemanticExpression>,
     },
@@ -149,27 +251,42 @@ pub enum SemanticOperation {
         arguments: Vec<SemanticExpression>,
     },
     Invoke {
-        signed: bool,
+        name: String,
+        signed: Option<bool>,
         instruction: SemanticExpression,
         accounts: SemanticExpression,
         account_count: SemanticExpression,
         signer_seeds: Option<SemanticExpression>,
+        signer_seed_count: SemanticExpression,
+        decoded: Option<Box<super::cpi::CpiInstruction>>,
     },
     DeriveProgramAddress {
         find_bump: bool,
         seeds: SemanticExpression,
         seed_count: SemanticExpression,
         program_id: SemanticExpression,
-    },
-    AnchorError {
-        code: u64,
-        name: String,
+        destination: SemanticExpression,
+        bump_destination: Option<SemanticExpression>,
     },
     ReadSysvar {
         name: String,
         destination: SemanticExpression,
+        arguments: Vec<SemanticExpression>,
+    },
+    SetReturnData {
+        data: SemanticExpression,
+        length: SemanticExpression,
+    },
+    GetReturnData {
+        destination: SemanticExpression,
+        capacity: SemanticExpression,
+        program_id_destination: SemanticExpression,
     },
     Syscall {
+        name: String,
+        arguments: Vec<SemanticExpression>,
+    },
+    Terminate {
         name: String,
         arguments: Vec<SemanticExpression>,
     },
@@ -183,6 +300,8 @@ pub enum SemanticOperation {
     },
     Call {
         target: CallTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_value: Option<Box<SemanticExpression>>,
         arguments: Vec<SemanticExpression>,
     },
     Store {
@@ -203,8 +322,24 @@ pub enum SemanticOperation {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SemanticAnnotation {
+    pub block: usize,
+    pub operation: AnnotationKind,
+    pub confidence: f32,
+    pub recognizer: String,
+    pub evidence: Vec<AddressRange>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SemanticStatement {
     pub block: usize,
+    pub pc: usize,
+    pub opcode: u8,
+    pub assembly: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syscall_hash: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<SemanticAnnotation>,
     pub operation: SemanticOperation,
     pub confidence: f32,
     pub recognizer: String,
@@ -212,10 +347,23 @@ pub struct SemanticStatement {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SemanticPhiSource {
+    pub block: Option<usize>,
+    pub value: SemanticExpression,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SemanticPhi {
+    pub register: Register,
+    pub sources: Vec<SemanticPhiSource>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SemanticBlock {
     pub start_pc: usize,
     pub predecessors: Vec<usize>,
     pub successors: Vec<usize>,
+    pub phis: Vec<SemanticPhi>,
     pub statements: Vec<SemanticStatement>,
 }
 
@@ -225,6 +373,7 @@ pub struct SemanticFunction {
     pub name: String,
     pub is_entrypoint: bool,
     pub instruction_handlers: Vec<InstructionHandler>,
+    pub effects: FunctionEffects,
     pub blocks: Vec<SemanticBlock>,
     pub total_low_operations: usize,
     pub unknown_operations: usize,
@@ -232,6 +381,7 @@ pub struct SemanticFunction {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InstructionHandler {
+    pub effects: Option<HandlerEffects>,
     pub discriminator: Vec<u8>,
     pub discriminator_length: u8,
     pub target_pc: usize,
@@ -268,6 +418,8 @@ pub struct InferredField {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InferredStructure {
     pub name: String,
+    pub function_pc: usize,
+    pub base: Expression,
     pub probable_account_data: bool,
     pub confidence: f32,
     pub fields: Vec<InferredField>,
@@ -275,6 +427,8 @@ pub struct InferredStructure {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SemanticProgram {
+    pub counts: OperationCounts,
+    pub text_vm_address: u64,
     pub schema_version: u32,
     pub sbpf_version: String,
     pub entrypoint_pc: usize,
@@ -293,12 +447,17 @@ pub struct FunctionSummary {
     pub block_count: usize,
     pub semantic_statement_count: usize,
     pub instruction_handlers: Vec<InstructionHandler>,
+    pub effects: FunctionEffects,
     pub total_low_operations: usize,
     pub unknown_operations: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct FunctionIndex {
+    pub counts: OperationCounts,
+    pub sbpf_version: String,
+    pub entrypoint_pc: usize,
+    pub text_vm_address: u64,
     pub schema_version: u32,
     pub functions: Vec<FunctionSummary>,
 }
@@ -306,6 +465,10 @@ pub struct FunctionIndex {
 impl SemanticProgram {
     pub fn function_index(&self) -> FunctionIndex {
         FunctionIndex {
+            counts: self.counts.clone(),
+            sbpf_version: self.sbpf_version.clone(),
+            entrypoint_pc: self.entrypoint_pc,
+            text_vm_address: self.text_vm_address,
             schema_version: self.schema_version,
             functions: self
                 .functions
@@ -321,6 +484,7 @@ impl SemanticProgram {
                         .map(|block| block.statements.len())
                         .sum(),
                     instruction_handlers: function.instruction_handlers.clone(),
+                    effects: function.effects.clone(),
                     total_low_operations: function.total_low_operations,
                     unknown_operations: function.unknown_operations,
                 })
@@ -341,7 +505,7 @@ pub fn build_semantic_ir(
         rodata_vm_address,
         input_layouts: &layouts,
     };
-    let recognizers = default_recognizers();
+    let recognizers = default_recognizers(&context);
     let mut functions = Vec::new();
 
     for function in &program.functions {
@@ -352,6 +516,7 @@ pub fn build_semantic_ir(
         functions.push(build_semantic_function(&context, function, matches));
     }
 
+    let counts = summarize(&mut functions);
     let accounts = collect_accounts(&functions);
     let inferred_structures = infer_structures(program);
     let total_low_operations = functions
@@ -364,6 +529,8 @@ pub fn build_semantic_ir(
         .sum();
 
     SemanticProgram {
+        counts,
+        text_vm_address: program.text_vm_address,
         schema_version: SEMANTIC_IR_SCHEMA_VERSION,
         sbpf_version: program.sbpf_version.clone(),
         entrypoint_pc: program.entrypoint_pc,
@@ -380,70 +547,91 @@ fn build_semantic_function(
     function: &LowFunction,
     matches: Vec<Recognition>,
 ) -> SemanticFunction {
-    let mut selected: BTreeMap<usize, Recognition> = BTreeMap::new();
+    // Inferences annotate the first piece of evidence. They must never consume
+    // a branch, call, store, or any of the other instructions they explain.
+    let mut annotations: BTreeMap<usize, Vec<SemanticAnnotation>> = BTreeMap::new();
+    let mut instruction_handlers = Vec::new();
     for recognition in matches {
-        for pc in &recognition.consumed_pcs {
-            let replace = selected
-                .get(pc)
-                .map(|existing| recognition.statement.confidence > existing.statement.confidence)
-                .unwrap_or(true);
-            if replace {
-                selected.insert(*pc, recognition.clone());
-            }
+        let annotation = recognition.statement;
+        let pc = recognition.pc;
+        if let AnnotationKind::InstructionDispatch {
+            discriminator,
+            discriminator_length,
+            target_pc,
+            target_name,
+        } = &annotation.operation
+        {
+            instruction_handlers.push(InstructionHandler {
+                effects: None,
+                discriminator: discriminator.clone(),
+                discriminator_length: *discriminator_length,
+                target_pc: *target_pc,
+                target_name: target_name.clone(),
+                confidence: annotation.confidence,
+                evidence: annotation.evidence.clone(),
+            });
         }
+        annotations.entry(pc).or_default().push(annotation);
     }
 
-    let mut emitted_recognitions = BTreeSet::new();
-    let mut instruction_handlers = Vec::new();
     let mut blocks = Vec::new();
     let mut total_low_operations = 0;
     let mut unknown_operations = 0;
-
     for block in &function.blocks {
-        let mut statements = Vec::new();
+        let mut statements = Vec::with_capacity(block.instructions.len());
         for instruction in &block.instructions {
+            let pc = instruction.address.pc;
+            let operation = lift_operation(context, function, instruction);
             total_low_operations += 1;
-            if matches!(instruction.operation, LowOperation::Unknown { .. }) {
-                unknown_operations += 1;
-            }
-            if let Some(recognition) = selected.get(&instruction.address.pc) {
-                let key = recognition
-                    .consumed_pcs
-                    .iter()
-                    .copied()
-                    .min()
-                    .unwrap_or(instruction.address.pc);
-                if emitted_recognitions.insert((key, recognition.statement.recognizer.clone())) {
-                    if let SemanticOperation::InstructionDispatch {
-                        discriminator,
-                        discriminator_length,
-                        target_pc,
-                        target_name,
-                    } = &recognition.statement.operation
-                    {
-                        instruction_handlers.push(InstructionHandler {
-                            discriminator: discriminator.clone(),
-                            discriminator_length: *discriminator_length,
-                            target_pc: *target_pc,
-                            target_name: target_name.clone(),
-                            confidence: recognition.statement.confidence,
-                            evidence: recognition.statement.evidence.clone(),
-                        });
-                    }
-                    statements.push(recognition.statement.clone());
+            unknown_operations +=
+                usize::from(matches!(operation, SemanticOperation::Unknown { .. }));
+            let syscall_hash = match instruction.raw_operation {
+                LowOperation::Syscall { hash, .. } => Some(hash),
+                _ => None,
+            };
+            statements.push(SemanticStatement {
+                block: block.start_pc,
+                pc,
+                opcode: instruction.opcode,
+                assembly: instruction.assembly.clone(),
+                syscall_hash,
+                annotations: annotations.remove(&pc).unwrap_or_default(),
+                operation,
+                confidence: 1.0,
+                recognizer: if syscall_hash.is_some() {
+                    "solana_syscall"
+                } else {
+                    "low_ir"
                 }
-                continue;
-            }
-            if let Some(statement) =
-                fallback_statement(context, function, block.start_pc, instruction)
-            {
-                statements.push(statement);
-            }
+                .into(),
+                evidence: vec![instruction.range()],
+            });
         }
+        let phis = block
+            .phis
+            .iter()
+            .filter_map(|phi| {
+                let ValueLocation::Register { register } = phi.location else {
+                    return None;
+                };
+                Some(SemanticPhi {
+                    register,
+                    sources: phi
+                        .sources
+                        .iter()
+                        .map(|source| SemanticPhiSource {
+                            block: source.block,
+                            value: semantic_expression(context, function, &source.value),
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
         blocks.push(SemanticBlock {
             start_pc: block.start_pc,
             predecessors: block.predecessors.clone(),
             successors: block.successors.clone(),
+            phis,
             statements,
         });
     }
@@ -453,19 +641,93 @@ fn build_semantic_function(
         name: function.name.clone(),
         is_entrypoint: function.is_entrypoint,
         instruction_handlers,
+        effects: FunctionEffects::from_blocks(function.start_pc, &blocks),
         blocks,
         total_low_operations,
         unknown_operations,
     }
 }
 
-fn fallback_statement(
+fn lift_operation(
     context: &RecognizerContext,
     function: &LowFunction,
-    block: usize,
-    instruction: &super::low_ir::LowInstruction,
-) -> Option<SemanticStatement> {
-    let operation = match &instruction.operation {
+    instruction: &LowInstruction,
+) -> SemanticOperation {
+    let lift = |expr: &Expression| semantic_expression(context, function, expr);
+    match &instruction.operation {
+        LowOperation::Assign { destination, value } => {
+            let result = lift(value);
+            match &instruction.raw_operation {
+                LowOperation::Assign {
+                    value:
+                        Expression::Binary {
+                            operator,
+                            width,
+                            left,
+                            right,
+                        },
+                    ..
+                } => SemanticOperation::Arithmetic {
+                    destination: *destination,
+                    operator: ArithmeticOperator::Binary(*operator),
+                    width: *width,
+                    operands: vec![*left.clone(), *right.clone()],
+                    result,
+                },
+                LowOperation::Assign {
+                    value:
+                        Expression::Unary {
+                            operator,
+                            width,
+                            value,
+                        },
+                    ..
+                } => SemanticOperation::Arithmetic {
+                    destination: *destination,
+                    operator: ArithmeticOperator::Unary(*operator),
+                    width: *width,
+                    operands: vec![*value.clone()],
+                    result,
+                },
+                // A forwarded stack reload still performed a read.
+                LowOperation::Load { width, address, .. } => {
+                    let address = instruction
+                        .uses
+                        .iter()
+                        .find_map(|usage| match usage.resource {
+                            ValueLocation::Stack { offset } => {
+                                Some(SemanticExpression::Stack { offset })
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| lift(address));
+                    SemanticOperation::Load {
+                        destination: *destination,
+                        address,
+                        width: *width,
+                        value: result,
+                    }
+                }
+                _ => SemanticOperation::Assign {
+                    destination: *destination,
+                    value: result,
+                },
+            }
+        }
+        LowOperation::Load {
+            destination,
+            address,
+            width,
+        } => SemanticOperation::Load {
+            destination: *destination,
+            address: lift(address),
+            width: *width,
+            value: lift(&Expression::Load {
+                pc: instruction.address.pc,
+                address: Box::new(address.clone()),
+                width: *width,
+            }),
+        },
         LowOperation::Branch {
             condition,
             taken,
@@ -477,26 +739,35 @@ fn fallback_statement(
         },
         LowOperation::Jump { target } => SemanticOperation::Jump { target: *target },
         LowOperation::Call {
-            target, arguments, ..
+            target,
+            target_value,
+            arguments,
+            ..
         } => SemanticOperation::Call {
             target: target.clone(),
-            arguments: arguments
-                .iter()
-                .map(|expression| semantic_expression(context, function, expression))
-                .collect(),
+            target_value: target_value.as_deref().map(lift).map(Box::new),
+            arguments: arguments.iter().map(lift).collect(),
         },
+        LowOperation::Syscall {
+            name, arguments, ..
+        } => lift_syscall(
+            context,
+            function,
+            instruction.address.pc,
+            name,
+            arguments,
+            arguments.iter().map(lift).collect(),
+        ),
         LowOperation::Store {
             address,
             value,
             width,
-        } if !matches!(address, Expression::StackAddress { .. }) => SemanticOperation::Store {
-            address: semantic_expression(context, function, address),
-            value: semantic_expression(context, function, value),
+        } => SemanticOperation::Store {
+            address: lift(address),
+            value: lift(value),
             width: *width,
         },
-        LowOperation::Return { value } => SemanticOperation::Return {
-            value: semantic_expression(context, function, value),
-        },
+        LowOperation::Return { value } => SemanticOperation::Return { value: lift(value) },
         LowOperation::Unknown {
             opcode,
             destination,
@@ -510,18 +781,7 @@ fn fallback_statement(
             offset: *offset,
             immediate: *immediate,
         },
-        LowOperation::Assign { .. }
-        | LowOperation::Load { .. }
-        | LowOperation::Store { .. }
-        | LowOperation::Syscall { .. } => return None,
-    };
-    Some(SemanticStatement {
-        block,
-        operation,
-        confidence: 1.0,
-        recognizer: "low_ir_fallback".to_string(),
-        evidence: vec![instruction.address.range()],
-    })
+    }
 }
 
 pub fn semantic_condition(
@@ -565,10 +825,9 @@ pub fn semantic_expression(
             signed_value: *signed_value,
         },
         Expression::StackAddress { offset } => SemanticExpression::Stack { offset: *offset },
-        Expression::RodataReference { address } => SemanticExpression::Rodata {
-            address: *address,
-            string: context.read_string(*address, None),
-        },
+        // A printable byte in an integer or key is not evidence of a string.
+        // Only decode text where the consumer supplies a length (e.g. sol_log_).
+        Expression::RodataReference { address } => SemanticExpression::Rodata { address: *address },
         Expression::Address { base, offset } => {
             let base = semantic_expression(context, function, base);
             semantic_address(base, *offset)
@@ -602,12 +861,9 @@ pub fn semantic_expression(
             width: *width,
             signed: *signed,
         },
-        Expression::Load { address, width } => {
-            if let (Some(layout), Expression::StackAddress { offset }) = (layout, address.as_ref())
-            {
-                if let Some(role) = stack_role(layout.stack_base, *offset) {
-                    return role;
-                }
+        Expression::Load { pc, address, width } => {
+            if let Some(role) = layout.and_then(|l| l.roles.get(pc)) {
+                return role.clone();
             }
             let address = semantic_expression(context, function, address);
             match address {
@@ -623,21 +879,31 @@ pub fn semantic_expression(
                         width: *width,
                     }
                 }
+                SemanticExpression::AccountsPointer if *width == MemoryWidth::U64 => {
+                    account_field_expression(0, *width).unwrap()
+                }
                 SemanticExpression::Address { base, offset }
                     if matches!(base.as_ref(), SemanticExpression::AccountsPointer) =>
                 {
-                    account_field_expression(offset).unwrap_or(SemanticExpression::Load {
+                    account_field_expression(offset, *width).unwrap_or(SemanticExpression::Load {
+                        pc: *pc,
                         address: Box::new(SemanticExpression::Address { base, offset }),
                         width: *width,
                     })
                 }
                 _ => SemanticExpression::Load {
+                    pc: *pc,
                     address: Box::new(address),
                     width: *width,
                 },
             }
         }
+        Expression::Definition { address, register } => SemanticExpression::Definition {
+            pc: address.pc,
+            register: *register,
+        },
         Expression::CallResult { address } => SemanticExpression::CallResult {
+            pc: address.pc,
             vm_address: address.vm_address,
         },
         Expression::Phi { block, location } => SemanticExpression::Phi {
@@ -670,18 +936,7 @@ fn semantic_address(base: SemanticExpression, offset: i64) -> SemanticExpression
     }
 }
 
-fn stack_role(stack_base: i64, offset: i64) -> Option<SemanticExpression> {
-    match offset.saturating_sub(stack_base) {
-        0 => Some(SemanticExpression::ProgramId),
-        8 => Some(SemanticExpression::AccountsPointer),
-        24 => Some(SemanticExpression::AccountCount),
-        32 => Some(SemanticExpression::InstructionDataPointer),
-        40 => Some(SemanticExpression::InstructionDataLength),
-        _ => None,
-    }
-}
-
-fn account_field_expression(offset: i64) -> Option<SemanticExpression> {
+fn account_field_expression(offset: i64, width: MemoryWidth) -> Option<SemanticExpression> {
     if offset < 0 {
         return None;
     }
@@ -699,7 +954,13 @@ fn account_field_expression(offset: i64) -> Option<SemanticExpression> {
         42 => AccountField::Executable,
         _ => return None,
     };
-    Some(SemanticExpression::AccountField { account, field })
+    let expected_width = match field {
+        AccountField::IsSigner | AccountField::IsWritable | AccountField::Executable => {
+            MemoryWidth::U8
+        }
+        _ => MemoryWidth::U64,
+    };
+    (width == expected_width).then_some(SemanticExpression::AccountField { account, field })
 }
 
 fn collect_accounts(functions: &[SemanticFunction]) -> Vec<SemanticAccount> {
@@ -718,12 +979,15 @@ fn collect_statement_accounts(
     statement: &SemanticStatement,
     accounts: &mut BTreeMap<AccountReference, SemanticAccount>,
 ) {
-    if let SemanticOperation::RequireAccount {
-        account,
-        constraint,
-        ..
-    } = &statement.operation
-    {
+    for annotation in &statement.annotations {
+        let AnnotationKind::RequireAccount {
+            account,
+            constraint,
+            ..
+        } = &annotation.operation
+        else {
+            continue;
+        };
         let item = accounts.entry(*account).or_insert_with(|| SemanticAccount {
             account: *account,
             observed_fields: Vec::new(),
@@ -753,16 +1017,43 @@ fn visit_operation_expressions(
 ) {
     let mut visit = |expression: &SemanticExpression| visit_expression(expression, visitor);
     match operation {
-        SemanticOperation::RequireAccount { expected, .. } => {
-            if let Some(expected) = expected {
-                visit(expected);
-            }
+        SemanticOperation::Arithmetic { result, .. } => visit(result),
+        SemanticOperation::Assign { value, .. } => visit(value),
+        SemanticOperation::Load { address, value, .. } => {
+            visit(address);
+            visit(value);
+        }
+        SemanticOperation::SetReturnData { data, length } => {
+            visit(data);
+            visit(length);
+        }
+        SemanticOperation::GetReturnData {
+            destination,
+            capacity,
+            program_id_destination,
+        } => {
+            visit(destination);
+            visit(capacity);
+            visit(program_id_destination);
         }
         SemanticOperation::Log { arguments, .. }
         | SemanticOperation::MemoryOperation { arguments, .. }
         | SemanticOperation::Hash { arguments, .. }
-        | SemanticOperation::Syscall { arguments, .. }
-        | SemanticOperation::Call { arguments, .. } => {
+        | SemanticOperation::ReadSysvar { arguments, .. }
+        | SemanticOperation::Terminate { arguments, .. }
+        | SemanticOperation::Syscall { arguments, .. } => {
+            for argument in arguments {
+                visit(argument);
+            }
+        }
+        SemanticOperation::Call {
+            target_value,
+            arguments,
+            ..
+        } => {
+            if let Some(target) = target_value {
+                visit(target);
+            }
             for argument in arguments {
                 visit(argument);
             }
@@ -772,11 +1063,13 @@ fn visit_operation_expressions(
             accounts,
             account_count,
             signer_seeds,
+            signer_seed_count,
             ..
         } => {
             visit(instruction);
             visit(accounts);
             visit(account_count);
+            visit(signer_seed_count);
             if let Some(seeds) = signer_seeds {
                 visit(seeds);
             }
@@ -785,13 +1078,18 @@ fn visit_operation_expressions(
             seeds,
             seed_count,
             program_id,
+            destination,
+            bump_destination,
             ..
         } => {
             visit(seeds);
             visit(seed_count);
             visit(program_id);
+            visit(destination);
+            if let Some(bump) = bump_destination {
+                visit(bump);
+            }
         }
-        SemanticOperation::ReadSysvar { destination, .. } => visit(destination),
         SemanticOperation::Branch { condition, .. } => {
             visit(&condition.left);
             visit(&condition.right);
@@ -801,11 +1099,7 @@ fn visit_operation_expressions(
             visit(value);
         }
         SemanticOperation::Return { value } => visit(value),
-        SemanticOperation::ParseProgramInput
-        | SemanticOperation::InstructionDispatch { .. }
-        | SemanticOperation::AnchorError { .. }
-        | SemanticOperation::Jump { .. }
-        | SemanticOperation::Unknown { .. } => {}
+        SemanticOperation::Jump { .. } | SemanticOperation::Unknown { .. } => {}
     }
 }
 
@@ -856,7 +1150,7 @@ fn infer_structures(program: &LowProgram) -> Vec<InferredStructure> {
                                 offset,
                                 width: *width,
                                 kind: AccessKind::Read,
-                                evidence: instruction.address.range(),
+                                evidence: instruction.range(),
                             });
                         }
                     }
@@ -868,7 +1162,7 @@ fn infer_structures(program: &LowProgram) -> Vec<InferredStructure> {
                                 offset,
                                 width: *width,
                                 kind: AccessKind::Write,
-                                evidence: instruction.address.range(),
+                                evidence: instruction.range(),
                             });
                         }
                     }
@@ -921,7 +1215,7 @@ fn infer_structures(program: &LowProgram) -> Vec<InferredStructure> {
         .into_iter()
         .take(64)
         .enumerate()
-        .map(|(index, (_, base, group))| {
+        .map(|(index, (function_pc, base, group))| {
             let offsets = group
                 .iter()
                 .map(|access| access.offset)
@@ -958,6 +1252,8 @@ fn infer_structures(program: &LowProgram) -> Vec<InferredStructure> {
                 field.name = format!("field_{field_index}");
             }
             InferredStructure {
+                function_pc,
+                base,
                 name: if probable_account_data {
                     format!("AccountType_{index}")
                 } else {
@@ -1012,6 +1308,7 @@ mod tests {
     #[test]
     fn recognizes_dereferenced_account_data_field() {
         let account_data = Expression::Load {
+            pc: 1,
             address: Box::new(Expression::Address {
                 base: Box::new(Expression::Register {
                     register: Register(2),

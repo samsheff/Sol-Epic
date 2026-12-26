@@ -21,15 +21,13 @@ pub mod utils;
 
 use cfg::*;
 use disass::disassemble_wrapper;
-use immediate_tracker::ImmediateTracker;
 use log::{debug, error};
 use solana_sbpf::{
-    ebpf::MM_RODATA_START, elf::Executable, program::BuiltinProgram, static_analysis::Analysis,
-    vm::Config,
+    ebpf, elf::Executable, program::BuiltinProgram, static_analysis::Analysis, vm::Config,
 };
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 use test_utils::TestContextObject;
-use utils::RegisterTracker;
+use utils::Disassembly;
 
 use crate::helpers;
 use anyhow::Result;
@@ -70,7 +68,6 @@ pub enum ReverseOutputMode {
     DisassemblyAndCFG(String),
 }
 
-#[allow(dead_code)]
 impl ReverseOutputMode {
     /// Retrieves the associated path string for the selected output mode.
     pub fn path(&self) -> &str {
@@ -109,77 +106,196 @@ pub fn analyze_program(
     only_entrypoint: bool,
 ) -> Result<()> {
     let executable = load_executable(Path::new(&target_bytecode), labeling)?;
-    let program = fs::read(&target_bytecode)
-        .map_err(|error| anyhow::anyhow!("Failed to read bytecode: {error}"))?;
-
     let spinner = helpers::spinner::get_new_spinner(String::from("Performing binary analysis..."));
-    // Perform analysis on the executable (e.g., necessary for disassembly, control flow graph, etc..).
-    let mut analysis = Analysis::from_executable(&executable)
-        .map_err(|error| anyhow::anyhow!("Failed to analyze executable: {error:?}"))?;
-    // Extract sbpf_version from the executable to use where needed
-    let sbpf_version = executable.get_sbpf_version();
+    let analysis = analyze_executable(&executable)?;
+    let image = Disassembly::new(&executable, &analysis);
     spinner.finish_using_style();
-
-    // Used to track all immediate datas in order to create a table with their possible associated values
-    let mut imm_tracker = ImmediateTracker::new(program.len() + MM_RODATA_START as usize);
-    let imm_tracker_wrapped = Some(&mut imm_tracker);
-
-    let mut reg_tracker = RegisterTracker::new();
-    let reg_tracker_wrapped = Some(&mut reg_tracker);
-
-    match mode {
-        ReverseOutputMode::Disassembly(path) => {
-            disassemble_wrapper(
-                &program,
-                &mut analysis,
-                imm_tracker_wrapped,
-                reg_tracker_wrapped,
-                sbpf_version,
-                &path,
-            )?;
-        }
-        ReverseOutputMode::ControlFlowGraph(path) => {
-            export_cfg_to_dot(
-                &program,
-                &mut analysis,
-                reg_tracker_wrapped,
-                sbpf_version,
-                &path,
-                reduced,
-                only_entrypoint,
-            )?;
-        }
-        ReverseOutputMode::DisassemblyAndCFG(path) => {
-            disassemble_wrapper(
-                &program,
-                &mut analysis,
-                imm_tracker_wrapped,
-                reg_tracker_wrapped,
-                sbpf_version,
-                &path,
-            )?;
-            // shadowing old one ref
-            let mut reg_tracker = RegisterTracker::new();
-            let reg_tracker_wrapped = Some(&mut reg_tracker);
-            export_cfg_to_dot(
-                &program,
-                &mut analysis,
-                reg_tracker_wrapped,
-                sbpf_version,
-                &path,
-                reduced,
-                only_entrypoint,
-            )?;
-        }
+    let path = Path::new(mode.path());
+    if !matches!(mode, ReverseOutputMode::ControlFlowGraph(_)) {
+        disassemble_wrapper(&image, &analysis, path)?;
+    }
+    if !matches!(mode, ReverseOutputMode::Disassembly(_)) {
+        export_cfg_to_dot(&image, &analysis, path, reduced, only_entrypoint)?;
     }
     Ok(())
+}
+
+pub(crate) fn analyze_executable(
+    executable: &Executable<TestContextObject>,
+) -> Result<Analysis<'_>> {
+    let (_, text) = executable.get_text_bytes();
+    anyhow::ensure!(
+        !text.is_empty() && text.len() % ebpf::INSN_SIZE == 0,
+        "invalid sBPF text length"
+    );
+    let mut analysis = Analysis::from_executable(executable)
+        .map_err(|error| anyhow::anyhow!("failed to analyze executable: {error:?}"))?;
+    complete_control_flow(executable, &mut analysis);
+    // Populate empty names even with symbol labeling disabled. Anza's
+    // disassembler otherwise emits empty labels and operands for direct calls.
+    for (&pc, (_, name)) in &mut analysis.functions {
+        if name.is_empty() || pc == analysis.entrypoint && name == &format!("function_{pc}") {
+            *name = if pc == analysis.entrypoint {
+                "entrypoint".into()
+            } else {
+                format!("function_{pc}")
+            };
+        }
+    }
+    analysis.label_basic_blocks();
+    Ok(analysis)
+}
+
+fn complete_control_flow(executable: &Executable<TestContextObject>, analysis: &mut Analysis) {
+    let version = executable.get_sbpf_version();
+    let mut roots = executable
+        .get_function_registry()
+        .iter()
+        .map(|(_, (_, pc))| pc)
+        .collect::<BTreeSet<_>>();
+    roots.insert(analysis.entrypoint);
+    if version.static_syscalls() {
+        // Stripped V3+ files can have no function symbols at all. The call
+        // displacement is relative to a slot PC, not a compact vector index.
+        for insn in &analysis.instructions {
+            if insn.opc == ebpf::CALL_IMM && insn.src == 1 {
+                let target = version.calculate_call_imm_target_pc(insn.ptr, insn.imm) as usize;
+                if analysis
+                    .instructions
+                    .binary_search_by_key(&target, |i| i.ptr)
+                    .is_ok()
+                {
+                    roots.insert(target);
+                }
+            }
+        }
+    }
+    // The generic sBPF analyzer has no knowledge of Solana's non-returning
+    // syscalls. Split after them and remove their fallthroughs before computing
+    // dominance. Code after an abort can still be reached by a different edge.
+    let terminals = analysis
+        .instructions
+        .iter()
+        .filter(|insn| {
+            insn.opc == ebpf::CALL_IMM
+                && (if version.static_syscalls() {
+                    insn.src == 0
+                } else {
+                    executable
+                        .get_function_registry()
+                        .lookup_by_key(insn.imm as u32)
+                        .is_none()
+                })
+                && syscalls::resolve_syscall_name(insn.imm as u32)
+                    .is_some_and(syscalls::is_terminal)
+        })
+        .map(|insn| insn.ptr)
+        .collect::<Vec<_>>();
+    let resplit =
+        !terminals.is_empty() || roots.iter().any(|pc| !analysis.functions.contains_key(pc));
+    if resplit {
+        analysis.functions.retain(|pc, _| roots.contains(pc));
+        for &pc in &roots {
+            analysis
+                .functions
+                .entry(pc)
+                .or_insert_with(|| (pc as u32, String::new()));
+        }
+        analysis.cfg_nodes.clear();
+        for &pc in &terminals {
+            analysis.cfg_nodes.entry(pc + 1).or_default();
+        }
+        analysis.split_into_basic_blocks(false, version);
+        for pc in terminals {
+            let Some((&start, block)) = analysis.cfg_nodes.range_mut(..=pc).next_back() else {
+                continue;
+            };
+            for target in std::mem::take(&mut block.destinations) {
+                if let Some(next) = analysis.cfg_nodes.get_mut(&target) {
+                    next.sources.retain(|source| *source != start);
+                }
+            }
+        }
+    }
+    // sbpf 0.14 can omit a function's first fallthrough when the next
+    // instruction is a loop header. This creates a spurious disconnected
+    // function, losing the loop and all of its callees in handler summaries.
+    let mut missing = Vec::new();
+    for (&pc, node) in &analysis.cfg_nodes {
+        if !node.destinations.is_empty() || node.instructions.is_empty() {
+            continue;
+        }
+        let last = &analysis.instructions[node.instructions.end - 1];
+        let class = last.opc & 7;
+        if class == ebpf::BPF_JMP64 || (class == ebpf::BPF_JMP32 && version.enable_jmp32()) {
+            continue;
+        }
+        if let Some(next) = analysis.instructions.get(node.instructions.end) {
+            if !roots.contains(&next.ptr) && analysis.cfg_nodes.contains_key(&next.ptr) {
+                missing.push((pc, next.ptr));
+            }
+        }
+    }
+    if !resplit && missing.is_empty() {
+        return;
+    }
+    for (pc, next) in missing {
+        analysis
+            .cfg_nodes
+            .get_mut(&pc)
+            .unwrap()
+            .destinations
+            .push(next);
+        analysis.cfg_nodes.get_mut(&next).unwrap().sources.push(pc);
+    }
+    // Recompute disconnected roots, dominance and def-use on the same CFG
+    // that all three output modes will consume.
+    analysis.functions.retain(|pc, _| roots.contains(pc));
+    analysis.cfg_nodes.remove(&analysis.super_root);
+    for node in analysis.cfg_nodes.values_mut() {
+        node.sources.retain(|&pc| pc != analysis.super_root);
+        node.dominated_children.clear();
+        node.dominator_parent = usize::MAX;
+    }
+    analysis.control_flow_graph_tarjan();
+    analysis.control_flow_graph_dominance_hierarchy();
+    analysis.dfg_forward_edges.clear();
+    analysis.dfg_reverse_edges.clear();
+    let outputs = analysis.intra_basic_block_data_flow(version);
+    analysis.inter_basic_block_data_flow(outputs);
+}
+
+// In the pinned loader, strict ELF label loading assumes that .symtab and
+// .strtab exist. Stripped V3+ programs are valid without either table.
+fn supports_labels(bytes: &[u8]) -> bool {
+    use solana_sbpf::elf_parser::Elf64;
+    if !Elf64::parse_file_header(bytes).is_ok_and(|(_, h)| h.e_flags >= 3) {
+        return true;
+    }
+    let Ok(elf) = Elf64::parse(bytes) else {
+        return false;
+    };
+    let Ok(Some(symbols)) = elf.symbol_table() else {
+        return false;
+    };
+    symbols.iter().any(|s| s.is_function())
+        && symbols
+            .iter()
+            .filter(|s| s.is_function())
+            .all(|s| elf.symbol_name(s.st_name).is_ok())
 }
 
 pub(crate) fn load_executable(
     target_bytecode: &Path,
     labeling: bool,
 ) -> Result<Executable<TestContextObject>> {
-    // Mocking a loader & create an executable
+    let elf = fs::read(target_bytecode).map_err(|error| {
+        anyhow::anyhow!(
+            "Failed to read bytecode '{}': {error}",
+            target_bytecode.display()
+        )
+    })?;
+    let labeling = labeling && supports_labels(&elf);
     let mut loader = BuiltinProgram::new_loader(Config {
         enable_symbol_and_section_labels: labeling,
         ..Config::default()
@@ -190,12 +306,6 @@ pub(crate) fn load_executable(
         .map_err(|e| anyhow::anyhow!("Failed to register syscalls: {:?}", e))?;
 
     let loader = Arc::new(loader);
-    let elf = fs::read(target_bytecode).map_err(|error| {
-        anyhow::anyhow!(
-            "Failed to read bytecode '{}': {error}",
-            target_bytecode.display()
-        )
-    })?;
     match Executable::<TestContextObject>::from_elf(&elf, loader) {
         Ok(executable) => Ok(executable),
         Err(err) => {
@@ -213,32 +323,33 @@ pub(crate) fn load_executable(
 mod tests {
     use super::*;
 
-    /// Tests disassembly and CFG generation on a standard bytecode.
     #[test]
-    fn test() {
-        let _ = analyze_program(
-            ReverseOutputMode::DisassemblyAndCFG(
-                "test_cases/base_sbf_addition_checker/out1/".to_string(),
-            ),
-            "test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so".to_string(),
-            true,
-            false,
-            false,
-        );
-    }
-
-    /// Tests disassembly and CFG generation on a SBF program.
-    #[test]
-    fn test2() {
-        let _ = analyze_program(
-            ReverseOutputMode::DisassemblyAndCFG(
-                "test_cases/base_sbf_addition_checker/out2/".to_string(),
-            ),
-            "test_cases/base_sbf_addition_checker/bytecodes/addition_checker_sbpf_solana.so"
-                .to_string(),
-            false,
-            false,
-            false,
-        );
+    fn reverse_writes_disassembly_and_cfg_in_both_label_modes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_cases/base_sbf_addition_checker/bytecodes");
+        for (name, labeling) in [
+            ("addition_checker.so", true),
+            ("addition_checker_sbpf_solana.so", false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let out = directory.path();
+            analyze_program(
+                ReverseOutputMode::DisassemblyAndCFG(out.display().to_string()),
+                root.join(name).display().to_string(),
+                labeling,
+                false,
+                false,
+            )
+            .unwrap();
+            let disassembly = fs::read_to_string(out.join("disassembly.out")).unwrap();
+            assert!(disassembly.contains("b\"You win!\""));
+            assert!(!disassembly.lines().any(|line| line.trim() == "call"));
+            assert!(fs::read_to_string(out.join("cfg.dot"))
+                .unwrap()
+                .contains("entrypoint"));
+            assert!(fs::read_to_string(out.join("immediate_data_table.out"))
+                .unwrap()
+                .contains("You win!"));
+        }
     }
 }

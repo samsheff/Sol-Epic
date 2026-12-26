@@ -13,7 +13,7 @@ File: `src/state/app_state.rs`
 
 ## Responsibilities
 
-- Parse and dispatch the correct CLI subcommand via `run_cli()`
+- Dispatch the subcommand parsed by Clap via `run_cli()`
 - Track cumulative state (e.g., build results, SAST matches)
 - Encapsulate application-wide control flow
 
@@ -35,30 +35,19 @@ pub struct AppState {
 
 ---
 
-## Core Method: `run_cli`
+## Command dispatch
 
-This is the entrypoint for CLI usage:
-
-```rust
-pub fn run_cli(&mut self)
-```
-
-It matches on the selected `Commands` enum variant:
+`main` awaits the command dispatcher and returns its result.
 
 ```rust
-match &self.cli.command {
-    Commands::Build { ... } => self.build_project(...),
-    Commands::Sast { ... } => self.run_sast(...),
-    Commands::Reverse { ... } => self.run_reverse(...),
-    ...
-}
+pub async fn run_cli(&mut self) -> anyhow::Result<()>
 ```
 
-Each arm delegates to a method that:
-
-1. Executes the logic of the command
-2. Logs the outcome
-3. Updates the internal state vector (`build_states`, `sast_states`) → _except for the reverse command_
+`run_cli` matches the selected `Commands` variant. The build and SAST
+handlers collect their results in `build_states` and `sast_states`.
+[`reverse`](../cli/reverse.md) and [`decompile`](../cli/decompile.md)
+write their results to disk and propagate errors to `main`. A caller can
+check the exit status before reading the output directory.
 
 ---
 
@@ -88,5 +77,5 @@ Leads to:
 
 ## Related
 
-- [CLI Overview](../cli/cli_usage.md)
+- [CLI Overview](../cli_usage.md)
 - [Architecture](../architecture.md)

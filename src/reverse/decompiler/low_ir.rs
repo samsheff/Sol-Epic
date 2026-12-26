@@ -1,4 +1,4 @@
-use crate::reverse::syscalls::resolve_syscall_name;
+use crate::reverse::syscalls::{is_terminal, resolve_syscall_name, syscall_arity};
 use serde::{Deserialize, Serialize};
 use solana_sbpf::{
     ebpf::{self, Insn},
@@ -9,7 +9,7 @@ use solana_sbpf::{
 };
 use std::collections::BTreeMap;
 
-pub const LOW_IR_SCHEMA_VERSION: u32 = 1;
+pub const LOW_IR_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InstructionAddress {
@@ -17,16 +17,7 @@ pub struct InstructionAddress {
     pub vm_address: u64,
 }
 
-impl InstructionAddress {
-    pub fn range(self) -> AddressRange {
-        AddressRange {
-            start: self.vm_address,
-            end: self.vm_address.saturating_add(ebpf::INSN_SIZE as u64),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct AddressRange {
     pub start: u64,
     pub end: u64,
@@ -69,10 +60,15 @@ pub enum BinaryOperator {
     Add,
     Subtract,
     Multiply,
+    UnsignedMultiplyHigh,
+    SignedMultiplyHigh,
     Divide,
+    SignedDivide,
     Modulo,
+    SignedModulo,
     BitAnd,
     BitOr,
+    HighOr,
     BitXor,
     ShiftLeft,
     ShiftRight,
@@ -84,6 +80,7 @@ pub enum BinaryOperator {
 pub enum UnaryOperator {
     Negate,
     ByteSwap,
+    LittleEndian,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -143,11 +140,18 @@ pub enum Expression {
         signed: bool,
     },
     Load {
+        /// The read that produced this value, even if the slot was later reused.
+        pc: usize,
         address: Box<Expression>,
         width: MemoryWidth,
     },
     CallResult {
         address: InstructionAddress,
+    },
+    /// Link to a prior value instead of recursively expanding an oversized expression.
+    Definition {
+        address: InstructionAddress,
+        register: Register,
     },
     Phi {
         block: usize,
@@ -220,6 +224,9 @@ pub enum LowOperation {
     },
     Call {
         target: CallTarget,
+        /// Value of the callx register before any ABI clobbers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_value: Option<Box<Expression>>,
         arguments: Vec<Expression>,
         result: Register,
     },
@@ -227,7 +234,7 @@ pub enum LowOperation {
         name: String,
         hash: u32,
         arguments: Vec<Expression>,
-        result: Register,
+        result: Option<Register>,
     },
     Return {
         value: Expression,
@@ -251,6 +258,7 @@ pub struct DefinitionUse {
 pub struct LowInstruction {
     pub address: InstructionAddress,
     pub opcode: u8,
+    pub assembly: String,
     pub reads: Vec<ValueLocation>,
     pub writes: Vec<ValueLocation>,
     pub raw_operation: LowOperation,
@@ -258,9 +266,24 @@ pub struct LowInstruction {
     pub uses: Vec<DefinitionUse>,
 }
 
+impl LowInstruction {
+    /// Inclusive start, exclusive end. A legacy lddw occupies two instruction slots.
+    pub fn range(&self) -> AddressRange {
+        let slots = if self.opcode == ebpf::LD_DW_IMM { 2 } else { 1 };
+        AddressRange {
+            start: self.address.vm_address,
+            end: self
+                .address
+                .vm_address
+                .saturating_add(slots * ebpf::INSN_SIZE as u64),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PhiSource {
-    pub block: usize,
+    /// None is the initial function input when an entry block has a back edge.
+    pub block: Option<usize>,
     pub value: Expression,
 }
 
@@ -311,15 +334,11 @@ pub fn build_low_ir<C: ContextObject>(
     analysis: &Analysis,
 ) -> LowProgram {
     let sbpf_version = executable.get_sbpf_version();
-    let (text_vm_address, _) = executable.get_text_bytes();
+    let (text_vm_address, text) = executable.get_text_bytes();
     let ro_region = executable.get_ro_region();
-    let function_lookup = function_lookup(analysis);
+    let image = crate::reverse::utils::Disassembly::new(executable, analysis);
     let function_starts: Vec<usize> = analysis.functions.keys().copied().collect();
-    let last_pc = analysis
-        .instructions
-        .last()
-        .map(|instruction| instruction.ptr + 1)
-        .unwrap_or_default();
+    let last_pc = text.len() / ebpf::INSN_SIZE;
 
     let functions = function_starts
         .iter()
@@ -366,11 +385,10 @@ pub fn build_low_ir<C: ContextObject>(
                         .map(|instruction| {
                             lift_instruction(
                                 instruction,
+                                image.instruction(analysis, instruction),
                                 text_vm_address,
                                 sbpf_version,
-                                &function_lookup,
-                                ro_region.vm_addr,
-                                ro_region.len,
+                                &image.functions,
                             )
                         })
                         .collect(),
@@ -400,52 +418,25 @@ pub fn build_low_ir<C: ContextObject>(
     }
 }
 
-fn function_lookup(analysis: &Analysis) -> BTreeMap<u32, (usize, String)> {
-    analysis
-        .functions
-        .iter()
-        .map(|(pc, (key, name))| {
-            (
-                *key,
-                (
-                    *pc,
-                    if name.is_empty() {
-                        format!("function_{pc}")
-                    } else {
-                        name.clone()
-                    },
-                ),
-            )
-        })
-        .collect()
-}
-
 fn lift_instruction(
     instruction: &Insn,
+    assembly: String,
     text_vm_address: u64,
     version: SBPFVersion,
     functions: &BTreeMap<u32, (usize, String)>,
-    rodata_start: u64,
-    rodata_len: u64,
 ) -> LowInstruction {
     let address = InstructionAddress {
         pc: instruction.ptr,
         vm_address: text_vm_address
             .saturating_add((instruction.ptr as u64).saturating_mul(ebpf::INSN_SIZE as u64)),
     };
-    let operation = decode_operation(
-        instruction,
-        address,
-        version,
-        functions,
-        rodata_start,
-        rodata_len,
-    );
+    let operation = decode_operation(instruction, version, functions);
     let (reads, writes) = operation_resources(&operation);
 
     LowInstruction {
         address,
         opcode: instruction.opc,
+        assembly,
         reads,
         writes,
         raw_operation: operation.clone(),
@@ -456,21 +447,14 @@ fn lift_instruction(
 
 fn decode_operation(
     instruction: &Insn,
-    address: InstructionAddress,
     version: SBPFVersion,
     functions: &BTreeMap<u32, (usize, String)>,
-    rodata_start: u64,
-    rodata_len: u64,
 ) -> LowOperation {
     if instruction.opc == ebpf::LD_DW_IMM && !version.disable_lddw() {
         let value = instruction.imm as u64;
         return LowOperation::Assign {
             destination: Register(instruction.dst),
-            value: if value >= rodata_start && value < rodata_start.saturating_add(rodata_len) {
-                Expression::RodataReference { address: value }
-            } else {
-                Expression::constant(value, None, 64)
-            },
+            value: Expression::constant(value, None, 64),
         };
     }
 
@@ -507,18 +491,22 @@ fn decode_operation(
         return assign_immediate(instruction, 32);
     }
     if instruction.opc == ebpf::MOV32_REG {
-        return assign_register(instruction, 32, true);
+        return assign_register(
+            instruction,
+            32,
+            version.explicit_sign_extension_of_results(),
+        );
     }
     if instruction.opc == ebpf::HOR64_IMM && version.enable_pqr() {
         return LowOperation::Assign {
             destination: Register(instruction.dst),
             value: Expression::Binary {
-                operator: BinaryOperator::BitOr,
+                operator: BinaryOperator::HighOr,
                 left: Box::new(Expression::register(instruction.dst)),
                 right: Box::new(Expression::constant(
-                    (instruction.imm as u32 as u64) << 32,
-                    None,
-                    64,
+                    instruction.imm as u32 as u64,
+                    Some(instruction.imm),
+                    32,
                 )),
                 width: 64,
             },
@@ -529,6 +517,12 @@ fn decode_operation(
         let destination = Expression::register(instruction.dst);
         let source = if register_source {
             Expression::register(instruction.src)
+        } else if matches!(
+            instruction.opc,
+            ebpf::UHMUL64_IMM | ebpf::UDIV64_IMM | ebpf::UREM64_IMM
+        ) && version.enable_pqr()
+        {
+            Expression::constant(instruction.imm as u32 as u64, None, width)
         } else {
             Expression::constant(instruction.imm as u64, Some(instruction.imm), width)
         };
@@ -566,11 +560,17 @@ fn decode_operation(
             },
         };
     }
-    if instruction.opc == ebpf::LE || instruction.opc == ebpf::BE {
+    if (instruction.opc == ebpf::LE && !version.disable_le() || instruction.opc == ebpf::BE)
+        && matches!(instruction.imm, 16 | 32 | 64)
+    {
         return LowOperation::Assign {
             destination: Register(instruction.dst),
             value: Expression::Unary {
-                operator: UnaryOperator::ByteSwap,
+                operator: if instruction.opc == ebpf::BE {
+                    UnaryOperator::ByteSwap
+                } else {
+                    UnaryOperator::LittleEndian
+                },
                 value: Box::new(Expression::register(instruction.dst)),
                 width: instruction.imm as u8,
             },
@@ -606,15 +606,16 @@ fn decode_operation(
         } else {
             !functions.contains_key(&key)
         };
-        let arguments = (1..=5).map(Expression::register).collect();
         if is_syscall {
+            let hash = instruction.imm as u32;
+            let name = resolve_syscall_name(hash).unwrap_or("unknown_syscall");
             return LowOperation::Syscall {
-                name: resolve_syscall_name(instruction.imm as u32)
-                    .unwrap_or("unknown_syscall")
-                    .to_string(),
-                hash: instruction.imm as u32,
-                arguments,
-                result: Register(0),
+                name: name.to_string(),
+                hash,
+                arguments: (1..=syscall_arity(name).unwrap_or(5))
+                    .map(Expression::register)
+                    .collect(),
+                result: (!is_terminal(name)).then_some(Register(0)),
             };
         }
         return LowOperation::Call {
@@ -625,7 +626,8 @@ fn decode_operation(
                     name: name.clone(),
                 })
                 .unwrap_or(CallTarget::Unknown { key }),
-            arguments,
+            target_value: None,
+            arguments: (1..=5).map(Expression::register).collect(),
             result: Register(0),
         };
     }
@@ -641,6 +643,7 @@ fn decode_operation(
             target: CallTarget::Indirect {
                 register: Register(register),
             },
+            target_value: Some(Box::new(Expression::register(register))),
             arguments: (1..=5).map(Expression::register).collect(),
             result: Register(0),
         };
@@ -651,7 +654,6 @@ fn decode_operation(
         };
     }
 
-    let _ = address;
     LowOperation::Unknown {
         opcode: instruction.opc,
         destination: Register(instruction.dst),
@@ -664,19 +666,23 @@ fn decode_operation(
 fn assign_immediate(instruction: &Insn, width: u8) -> LowOperation {
     LowOperation::Assign {
         destination: Register(instruction.dst),
-        value: Expression::constant(instruction.imm as u64, Some(instruction.imm), width),
+        value: if width == 32 {
+            Expression::constant(instruction.imm as u32 as u64, None, width)
+        } else {
+            Expression::constant(instruction.imm as u64, Some(instruction.imm), width)
+        },
     }
 }
 
-fn assign_register(instruction: &Insn, width: u8, cast: bool) -> LowOperation {
+fn assign_register(instruction: &Insn, width: u8, signed: bool) -> LowOperation {
     let value = Expression::register(instruction.src);
     LowOperation::Assign {
         destination: Register(instruction.dst),
-        value: if cast {
+        value: if width == 32 {
             Expression::Cast {
                 value: Box::new(value),
                 width,
-                signed: false,
+                signed,
             }
         } else {
             value
@@ -789,14 +795,26 @@ fn arithmetic(opcode: u8, version: SBPFVersion) -> Option<(BinaryOperator, u8, b
             ebpf::LMUL32_REG => Some((BinaryOperator::Multiply, 32, true)),
             ebpf::LMUL64_IMM => Some((BinaryOperator::Multiply, 64, false)),
             ebpf::LMUL64_REG => Some((BinaryOperator::Multiply, 64, true)),
-            ebpf::UDIV32_IMM | ebpf::SDIV32_IMM => Some((BinaryOperator::Divide, 32, false)),
-            ebpf::UDIV32_REG | ebpf::SDIV32_REG => Some((BinaryOperator::Divide, 32, true)),
-            ebpf::UDIV64_IMM | ebpf::SDIV64_IMM => Some((BinaryOperator::Divide, 64, false)),
-            ebpf::UDIV64_REG | ebpf::SDIV64_REG => Some((BinaryOperator::Divide, 64, true)),
-            ebpf::UREM32_IMM | ebpf::SREM32_IMM => Some((BinaryOperator::Modulo, 32, false)),
-            ebpf::UREM32_REG | ebpf::SREM32_REG => Some((BinaryOperator::Modulo, 32, true)),
-            ebpf::UREM64_IMM | ebpf::SREM64_IMM => Some((BinaryOperator::Modulo, 64, false)),
-            ebpf::UREM64_REG | ebpf::SREM64_REG => Some((BinaryOperator::Modulo, 64, true)),
+            ebpf::UHMUL64_IMM => Some((BinaryOperator::UnsignedMultiplyHigh, 64, false)),
+            ebpf::UHMUL64_REG => Some((BinaryOperator::UnsignedMultiplyHigh, 64, true)),
+            ebpf::SHMUL64_IMM => Some((BinaryOperator::SignedMultiplyHigh, 64, false)),
+            ebpf::SHMUL64_REG => Some((BinaryOperator::SignedMultiplyHigh, 64, true)),
+            ebpf::UDIV32_IMM => Some((BinaryOperator::Divide, 32, false)),
+            ebpf::UDIV32_REG => Some((BinaryOperator::Divide, 32, true)),
+            ebpf::UDIV64_IMM => Some((BinaryOperator::Divide, 64, false)),
+            ebpf::UDIV64_REG => Some((BinaryOperator::Divide, 64, true)),
+            ebpf::SDIV32_IMM => Some((BinaryOperator::SignedDivide, 32, false)),
+            ebpf::SDIV32_REG => Some((BinaryOperator::SignedDivide, 32, true)),
+            ebpf::SDIV64_IMM => Some((BinaryOperator::SignedDivide, 64, false)),
+            ebpf::SDIV64_REG => Some((BinaryOperator::SignedDivide, 64, true)),
+            ebpf::UREM32_IMM => Some((BinaryOperator::Modulo, 32, false)),
+            ebpf::UREM32_REG => Some((BinaryOperator::Modulo, 32, true)),
+            ebpf::UREM64_IMM => Some((BinaryOperator::Modulo, 64, false)),
+            ebpf::UREM64_REG => Some((BinaryOperator::Modulo, 64, true)),
+            ebpf::SREM32_IMM => Some((BinaryOperator::SignedModulo, 32, false)),
+            ebpf::SREM32_REG => Some((BinaryOperator::SignedModulo, 32, true)),
+            ebpf::SREM64_IMM => Some((BinaryOperator::SignedModulo, 64, false)),
+            ebpf::SREM64_REG => Some((BinaryOperator::SignedModulo, 64, true)),
             _ => None,
         }
     } else {
@@ -926,17 +944,21 @@ fn operation_resources(operation: &LowOperation) -> (Vec<ValueLocation>, Vec<Val
             reads.push(ValueLocation::Memory);
             writes.push(ValueLocation::Memory);
         }
-        LowOperation::Syscall { arguments, .. } => {
+        LowOperation::Syscall {
+            arguments, result, ..
+        } => {
             for argument in arguments {
                 collect_registers(argument, &mut reads);
             }
-            for register in 0..=5 {
-                writes.push(ValueLocation::Register {
-                    register: Register(register),
-                });
-            }
             reads.push(ValueLocation::Memory);
-            writes.push(ValueLocation::Memory);
+            if result.is_some() {
+                for register in 0..=5 {
+                    writes.push(ValueLocation::Register {
+                        register: Register(register),
+                    });
+                }
+                writes.push(ValueLocation::Memory);
+            }
         }
         LowOperation::Return { value } => {
             collect_registers(value, &mut reads);
@@ -981,6 +1003,7 @@ fn collect_registers(expression: &Expression, resources: &mut Vec<ValueLocation>
         | Expression::StackAddress { .. }
         | Expression::RodataReference { .. }
         | Expression::CallResult { .. }
+        | Expression::Definition { .. }
         | Expression::Phi { .. } => {}
     }
 }

@@ -145,7 +145,7 @@ pub enum Commands {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     fmt::Subscriber::builder()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "sol_azy=error".into()))
         .pretty()

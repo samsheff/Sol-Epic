@@ -6,6 +6,7 @@ sol-azy provides a command-line interface (CLI) for interacting with Solana prog
 - Generate Anchor programs audit-friendly summary
 - Running static analysis
 - Reversing compiled bytecode
+- Decompiling sBPF into semantic IR and pseudocode
 - Modifying CFG .dot files
 - Fetching deployed bytecode
 - (Future) Fuzzing and testing support
@@ -62,7 +63,17 @@ cargo run -- reverse --mode both --out-dir ./out --bytecodes-file ./program.so -
 
 ---
 
-### [`dotting`](../reverse/dotting.md)
+### [`decompile`](cli/decompile.md)
+
+Trace handlers, arithmetic and cross-program invocations back to individual instructions. Start with `functions.json` for a summary.
+
+```sh
+cargo run --release -- decompile --bytecodes-file ./program.so --out-dir ./out
+```
+
+---
+
+### [`dotting`](reverse/dotting.md)
 
 Allows you to edit a reduced control flow graph (`.dot`) by selectively re-inserting functions from the full graph.
 This is especially useful when working with large binaries where the full CFG is too dense.
@@ -76,7 +87,7 @@ cargo run -- dotting \
 
 ---
 
-### [`fetcher`](../reverse/fetcher.md)
+### [`fetcher`](cli/fetcher.md)
 
 Fetches an on-chain deployed Solana program’s bytecode (`.so`) using its program ID.
 Useful when you want to analyze a program without having its local source or compiled artifact.
@@ -114,10 +125,11 @@ To get started with sol-azy:
 2. [Build your project](cli/build.md)
 3. [Run static analysis](cli/sast.md)
 4. [Reverse engineer the bytecode](cli/reverse.md)
+5. [Trace handler effects](cli/decompile.md)
 
 ---
 
 ## Related
 
-- [Architecture Overview](../architecture/app_state.md)
-- [Writing Custom Rules](../rules/format.md)
+- [Architecture Overview](architecture/app_state.md)
+- [Writing Custom Rules](rules/format.md)
