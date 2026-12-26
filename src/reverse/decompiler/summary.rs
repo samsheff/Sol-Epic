@@ -4,10 +4,10 @@
 use super::{
     cpi::CpiAction,
     low_ir::CallTarget,
-    semantic::{AnnotationKind, SemanticBlock, SemanticFunction, SemanticOperation},
+    semantic::{AnnotationKind, HandlerTarget, SemanticBlock, SemanticFunction, SemanticOperation},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OperationCounts {
@@ -53,6 +53,9 @@ pub struct Invocation {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HandlerEffects {
     pub direct: OperationCounts,
+    /// For an inline arm, the reachable subset of the dispatcher's CFG.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_block_pcs: Vec<usize>,
     /// Includes the target itself. These are potential effects, not an execution trace.
     pub reachable: OperationCounts,
     pub reachable_function_count: usize,
@@ -71,10 +74,13 @@ pub struct FunctionEffects {
 }
 
 impl FunctionEffects {
-    pub(super) fn from_blocks(function_pc: usize, blocks: &[SemanticBlock]) -> Self {
+    pub(super) fn from_blocks<'a>(
+        function_pc: usize,
+        blocks: impl IntoIterator<Item = &'a SemanticBlock>,
+    ) -> Self {
         let mut effects = Self::default();
         let counts = &mut effects.counts;
-        for statement in blocks.iter().flat_map(|b| &b.statements) {
+        for statement in blocks.into_iter().flat_map(|b| &b.statements) {
             counts.instructions += 1;
             if let Some(hash) = statement.syscall_hash {
                 counts.syscalls += 1;
@@ -183,7 +189,9 @@ impl OperationCounts {
     }
 }
 
-pub(super) fn summarize(functions: &mut [SemanticFunction]) -> OperationCounts {
+pub(super) fn summarize(
+    functions: &mut [SemanticFunction],
+) -> (OperationCounts, Option<HandlerEffects>) {
     let mut total = OperationCounts::default();
     let mut graph = BTreeMap::new();
     for function in functions.iter() {
@@ -191,29 +199,102 @@ pub(super) fn summarize(functions: &mut [SemanticFunction]) -> OperationCounts {
         graph.insert(function.start_pc, &function.effects);
     }
     let mut handlers = BTreeMap::new();
-    for handler in functions.iter().flat_map(|f| &f.instruction_handlers) {
-        handlers
-            .entry(handler.target_pc)
-            .or_insert_with(|| reachable(&graph, handler.target_pc));
-    }
-    for handler in functions
-        .iter_mut()
-        .flat_map(|f| &mut f.instruction_handlers)
+    let mut implementations: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for function in functions
+        .iter()
+        .filter(|f| !f.instruction_handlers.is_empty())
     {
-        handler.effects = handlers[&handler.target_pc].clone();
+        for handler in &function.instruction_handlers {
+            let root = handler.implementation_pc();
+            implementations
+                .entry(root)
+                .or_default()
+                .insert(handler.branch_pc);
+            // Leave missing targets without a summary so coverage validation
+            // reports a malformed handler instead of indexing a missing node.
+            let Some(&implementation) = graph.get(&root) else {
+                continue;
+            };
+            handlers
+                .entry((root, handler.target_pc))
+                .or_insert_with(|| {
+                    if handler.target_kind == HandlerTarget::Function {
+                        return reachable(&graph, root, implementation);
+                    }
+                    let blocks = inline_blocks(function, handler.match_block);
+                    let direct = FunctionEffects::from_blocks(root, blocks.values().copied());
+                    let mut effects = reachable(&graph, root, &direct);
+                    effects.inline_block_pcs = blocks.into_keys().collect();
+                    effects
+                });
+        }
     }
-    total
+    let entrypoint_effects = functions
+        .iter()
+        .find(|f| handlers.is_empty() && f.is_entrypoint)
+        .map(|f| reachable(&graph, f.start_pc, &f.effects));
+    for function in functions {
+        function.handler_branch_pcs = implementations
+            .remove(&function.start_pc)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for handler in &mut function.instruction_handlers {
+            handler.effects = handlers
+                .get(&(handler.implementation_pc(), handler.target_pc))
+                .cloned();
+        }
+    }
+    (total, entrypoint_effects)
 }
 
-fn reachable(graph: &BTreeMap<usize, &FunctionEffects>, root: usize) -> Option<HandlerEffects> {
-    let direct = graph.get(&root)?.counts.clone();
+// A matched arm can include branches, loops and shared continuations. Never
+// restart dispatch, or count all siblings just because they share a function.
+fn inline_blocks(function: &SemanticFunction, start: usize) -> BTreeMap<usize, &SemanticBlock> {
+    let mut selected = BTreeMap::new();
+    let mut pending = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(pc) = pending.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let Ok(index) = function.blocks.binary_search_by_key(&pc, |b| b.start_pc) else {
+            continue;
+        };
+        let block = &function.blocks[index];
+        if pc != start
+            && block
+                .statements
+                .iter()
+                .flat_map(|s| &s.annotations)
+                .any(|a| {
+                    matches!(
+                        a.operation,
+                        AnnotationKind::InstructionDispatch { .. }
+                            | AnnotationKind::FrameworkDispatch { .. }
+                    )
+                })
+        {
+            continue;
+        }
+        selected.insert(pc, block);
+        pending.extend_from_slice(&block.successors);
+    }
+    selected
+}
+
+fn reachable(
+    graph: &BTreeMap<usize, &FunctionEffects>,
+    root: usize,
+    direct: &FunctionEffects,
+) -> HandlerEffects {
     let mut reachable = OperationCounts::default();
     let mut invocations = Vec::new();
     let mut wrapped_requests = Vec::new();
     let mut queue = VecDeque::from([root]);
     let mut parents = BTreeMap::from([(root, None)]);
     while let Some(pc) = queue.pop_front() {
-        let function = graph[&pc];
+        let function = if pc == root { direct } else { graph[&pc] };
         reachable.add(&function.counts);
         for (sites, output) in [
             (&function.invocations, &mut invocations),
@@ -241,12 +322,13 @@ fn reachable(graph: &BTreeMap<usize, &FunctionEffects>, root: usize) -> Option<H
             }
         }
     }
-    Some(HandlerEffects {
-        direct,
+    HandlerEffects {
+        direct: direct.counts.clone(),
+        inline_block_pcs: Vec::new(),
         reachable,
         reachable_function_count: parents.len(),
         reachable_function_pcs: parents.keys().copied().collect(),
         invocations,
         wrapped_requests,
-    })
+    }
 }

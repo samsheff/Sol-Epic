@@ -1,7 +1,7 @@
 use super::low_ir::{
-    BinaryOperator, CallTarget, DefinitionUse, Expression, InstructionAddress, LowBasicBlock,
-    LowFunction, LowOperation, LowProgram, MemoryWidth, PhiNode, PhiSource, Register,
-    UnaryOperator, ValueLocation,
+    cast_integer, BinaryOperator, CallTarget, DefinitionUse, Expression, InstructionAddress,
+    LowBasicBlock, LowFunction, LowOperation, LowProgram, MemoryWidth, PhiNode, PhiSource,
+    Register, UnaryOperator, ValueLocation,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -781,6 +781,17 @@ fn simplify_binary(
         }
     }
 
+    // LLVM's and32 -1 zero-extends a narrow load. Keep the ALU statement
+    // and simplify only its result when no loaded bit can change.
+    if operator == BinaryOperator::BitAnd {
+        if let Expression::Load { width: size, .. } = &left {
+            let loaded = width_mask(8 * size.bytes());
+            if constant(&right).is_some_and(|mask| mask & width_mask(width) & loaded == loaded) {
+                return left;
+            }
+        }
+    }
+
     if width == 64 && operator == BinaryOperator::Add {
         if let Expression::StackAddress { offset } = left {
             if let Some(addend) = signed_constant(&right) {
@@ -825,11 +836,7 @@ fn simplify_binary(
 
 fn simplify_cast(value: Expression, width: u8, signed: bool) -> Expression {
     if let Some(constant) = constant(&value) {
-        let value = if signed {
-            ((constant << (64 - width)) as i64 >> (64 - width)) as u64
-        } else {
-            constant & width_mask(width)
-        };
+        let value = cast_integer(constant, width, signed);
         Expression::constant(value, None, width)
     } else {
         Expression::Cast {

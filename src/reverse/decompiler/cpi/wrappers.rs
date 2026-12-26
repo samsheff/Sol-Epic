@@ -4,8 +4,7 @@
 mod accounts;
 
 use super::{
-    constant, decode_layout, preceding, CpiAction, Layout, TokenTransferKind, SYSTEM, TOKEN,
-    TOKEN_2022,
+    constant, decode_layout, CpiAction, Layout, TokenTransferKind, SYSTEM, TOKEN, TOKEN_2022,
 };
 use crate::reverse::decompiler::{
     low_ir::{
@@ -15,6 +14,9 @@ use crate::reverse::decompiler::{
     recognizers::{Recognition, Recognizer, RecognizerContext},
     semantic::{semantic_expression, AnnotationKind, SemanticAnnotation},
     summary::{CallSite, Invocation},
+    trace::{
+        dominates, forwards_unchanged, instructions, last_store, preceding, stack, unique_spill,
+    },
 };
 use solana_sdk::pubkey::Pubkey;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,10 +35,6 @@ struct Wrapper {
 pub(in crate::reverse::decompiler) struct CpiWrapperRecognizer {
     wrappers: BTreeMap<usize, Wrapper>,
     copies: BTreeSet<usize>,
-}
-
-fn instructions(function: &LowFunction) -> impl Iterator<Item = &LowInstruction> {
-    function.blocks.iter().flat_map(|block| &block.instructions)
 }
 
 fn direct_call(i: &LowInstruction) -> Option<(usize, &[Expression])> {
@@ -61,13 +59,6 @@ fn argument(expr: &Expression) -> Option<usize> {
     }
 }
 
-fn stack(expr: &Expression) -> Option<i64> {
-    match expr {
-        Expression::StackAddress { offset } => Some(*offset),
-        _ => None,
-    }
-}
-
 fn at_offset(expr: &Expression, expected: i64) -> Option<&Expression> {
     match expr {
         Expression::Address { base, offset } if *offset == expected => Some(base),
@@ -86,110 +77,6 @@ fn load_from(expr: &Expression, offset: i64) -> Option<&Expression> {
         return None;
     };
     at_offset(address, offset)
-}
-
-fn last_store<'a>(
-    trace: &[&'a LowInstruction],
-    slot: i64,
-    size: u8,
-) -> Option<(&'a LowInstruction, &'a Expression)> {
-    for &i in trace.iter().rev() {
-        if matches!(
-            i.operation,
-            LowOperation::Call { .. } | LowOperation::Syscall { .. } | LowOperation::Unknown { .. }
-        ) {
-            return None;
-        }
-        if let LowOperation::Store { address, .. } = &i.operation {
-            stack(address)?;
-        }
-        if let LowOperation::Store {
-            address: Expression::StackAddress { offset },
-            value,
-            width,
-        } = &i.operation
-        {
-            if *offset < slot.checked_add(i64::from(size))?
-                && offset.checked_add(i64::from(width.bytes()))? > slot
-            {
-                return (*offset == slot && width.bytes() == size).then_some((i, value));
-            }
-        }
-    }
-    None
-}
-
-// Passing the original register is not enough if the wrapper has written
-// through it (or handed it off to an opaque helper) on the way to the call.
-fn forwards_unchanged(function: &LowFunction, site: usize) -> bool {
-    let Some(index) = function
-        .blocks
-        .partition_point(|b| b.start_pc <= site)
-        .checked_sub(1)
-    else {
-        return false;
-    };
-    let mut pending = vec![(index, site)];
-    let mut seen = BTreeSet::new();
-    while let Some((index, limit)) = pending.pop() {
-        if !seen.insert((index, limit)) {
-            continue;
-        }
-        let block = &function.blocks[index];
-        for insn in block
-            .instructions
-            .iter()
-            .take_while(|i| i.address.pc < limit)
-        {
-            match &insn.operation {
-                LowOperation::Store {
-                    address: Expression::StackAddress { .. },
-                    ..
-                } => {}
-                LowOperation::Syscall { name, .. } if name.starts_with("sol_log_") => {}
-                LowOperation::Store { .. }
-                | LowOperation::Call { .. }
-                | LowOperation::Unknown { .. }
-                | LowOperation::Syscall { .. } => return false,
-                _ => {}
-            }
-        }
-        for pred in &block.predecessors {
-            let Ok(index) = function.blocks.binary_search_by_key(pred, |b| b.start_pc) else {
-                return false;
-            };
-            pending.push((index, usize::MAX));
-        }
-    }
-    true
-}
-
-fn dominates(function: &LowFunction, source: usize, dest: usize) -> bool {
-    let mut pc = dest;
-    while let Some(index) = function
-        .blocks
-        .partition_point(|b| b.start_pc <= pc)
-        .checked_sub(1)
-    {
-        let block = &function.blocks[index];
-        if block.start_pc <= source && source <= pc {
-            return true;
-        }
-        let Some(parent) = block.immediate_dominator else {
-            break;
-        };
-        let Ok(index) = function
-            .blocks
-            .binary_search_by_key(&parent, |b| b.start_pc)
-        else {
-            break;
-        };
-        let Some(last) = function.blocks[index].instructions.last() else {
-            break;
-        };
-        pc = last.address.pc;
-    }
-    false
 }
 
 fn is_copy(function: &LowFunction) -> bool {
@@ -217,6 +104,12 @@ fn is_copy(function: &LowFunction) -> bool {
 }
 
 impl CpiWrapperRecognizer {
+    /// A call to an invoke wrapper can carry the caller's own request.
+    /// The wrapper alone cannot describe that instruction or its signers.
+    pub(in crate::reverse::decompiler) fn is_wrapper(&self, pc: usize) -> bool {
+        self.wrappers.contains_key(&pc)
+    }
+
     pub(in crate::reverse::decompiler) fn new(program: &LowProgram) -> Self {
         let mut analysis = Self {
             copies: program
@@ -447,14 +340,6 @@ impl Recognizer for CpiWrapperRecognizer {
     }
 }
 
-fn get_function(program: &LowProgram, pc: usize) -> Option<&LowFunction> {
-    let index = program
-        .functions
-        .binary_search_by_key(&pc, |f| f.start_pc)
-        .ok()?;
-    program.functions.get(index)
-}
-
 // A phi can join several independent reads of the same spill. Check
 // every incoming definition, rejecting cycles without a concrete source.
 fn all_sources<'a>(
@@ -470,14 +355,10 @@ fn all_sources<'a>(
             if !seen.insert((*block, location)) {
                 continue;
             }
-            let Ok(index) = function.blocks.binary_search_by_key(block, |b| b.start_pc) else {
+            let Some(block) = function.block(*block) else {
                 return false;
             };
-            let Some(phi) = function.blocks[index]
-                .phis
-                .iter()
-                .find(|phi| &phi.location == location)
-            else {
+            let Some(phi) = block.phis.iter().find(|phi| &phi.location == location) else {
                 return false;
             };
             if phi.sources.is_empty() {
@@ -513,8 +394,7 @@ fn from_argument(function: &LowFunction, value: &Expression, index: usize) -> bo
 // All reaching stores must agree at the point of the read. A different
 // match arm can reuse this slot without changing the already loaded value.
 fn spilled_argument(function: &LowFunction, pc: usize, slot: i64, index: usize) -> bool {
-    let end = function.blocks.partition_point(|b| b.start_pc <= pc);
-    let Some(start) = function.blocks[..end].last() else {
+    let Some(start) = function.block_containing(pc) else {
         return false;
     };
     let mut pending = vec![(start, pc)];
@@ -553,10 +433,10 @@ fn spilled_argument(function: &LowFunction, pc: usize, slot: i64, index: usize) 
                 return false;
             }
             for pred in &block.predecessors {
-                let Ok(n) = function.blocks.binary_search_by_key(pred, |b| b.start_pc) else {
+                let Some(previous) = function.block(*pred) else {
                     return false;
                 };
-                pending.push((&function.blocks[n], usize::MAX));
+                pending.push((previous, usize::MAX));
             }
         }
     }
@@ -625,7 +505,7 @@ fn packed_vec(
     let (pointer, address) = field(8)?;
     let mut evidence = vec![size, pointer];
     if address != buffer {
-        let (spill, value) = accounts::unique_spill(packer, address)?;
+        let (spill, value) = unique_spill(packer, address)?;
         if value != buffer {
             return None;
         }
@@ -797,7 +677,7 @@ impl CpiWrapperRecognizer {
                     if stack(args.first()?) != Some(start) {
                         return None;
                     }
-                    let builder = get_function(context.program, target)?;
+                    let builder = context.program.function(target)?;
                     evidence.push(i.range());
                     if let Some((program, range)) = program_id(context, args.get(1)?) {
                         if matches!(program.as_str(), TOKEN | TOKEN_2022) {
@@ -878,7 +758,7 @@ impl CpiWrapperRecognizer {
         let tag @ (3 | 12) = constant(tag)? else {
             return None;
         };
-        let packer = get_function(context.program, target)?;
+        let packer = context.program.function(target)?;
         evidence.extend(pack_evidence(packer, tag)?);
         evidence.extend([i.range(), tag_store.range()]);
         let variant = if tag == 12 {
@@ -961,7 +841,7 @@ fn system_transfer(
             continue;
         }
         let (amount_store, amount) = last_store(&setup, data.checked_add(8)?, 8)?;
-        let serializer = get_function(context.program, target)?;
+        let serializer = context.program.function(target)?;
         let untag = instructions(serializer).find(|i| matches!(&i.operation,
             LowOperation::Assign { value: Expression::Binary { operator: BinaryOperator::BitXor, left, right, .. }, .. }
             if load_from(left, 0).and_then(argument) == Some(2) && constant(right) == Some(NICHE)))?;

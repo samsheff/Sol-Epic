@@ -1,10 +1,11 @@
 use super::cpi::{CpiAction, CpiInstruction, TokenTransferKind};
 use super::low_ir::{CallTarget, ComparisonOperator, Expression};
 use super::semantic::{
-    AccountConstraint, AccountField, AnnotationKind, ArithmeticOperator, SemanticAnnotation,
-    SemanticExpression, SemanticOperation, SemanticProgram, SemanticStatement,
+    AccountConstraint, AccountField, AnnotationKind, ArithmeticOperator, DispatchBasis,
+    HandlerTarget, SemanticAnnotation, SemanticExpression, SemanticOperation, SemanticProgram,
+    SemanticStatement,
 };
-use super::summary::{Invocation, OperationCounts};
+use super::summary::{HandlerEffects, Invocation, OperationCounts};
 use std::{collections::BTreeMap, fmt::Write};
 
 pub fn render_pseudocode(program: &SemanticProgram) -> String {
@@ -58,12 +59,24 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
     .unwrap();
 
     let mut handler_names: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
-    for handler in program
-        .functions
-        .iter()
-        .flat_map(|f| &f.instruction_handlers)
-    {
-        if handler_names.is_empty() {
+    let mut inline_names: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    if let Some(effects) = &program.entrypoint_effects {
+        writeln!(
+            output,
+            "\n# No instruction discriminator identified. Start at entrypoint pc {}.",
+            program.entrypoint_pc
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "# Reachable from entrypoint: {}",
+            render_counts(&effects.reachable)
+        )
+        .unwrap();
+        render_invocations(&mut output, effects);
+    }
+    for (index, handler) in program.instruction_handlers.iter().enumerate() {
+        if index == 0 {
             writeln!(
                 output,
                 "\n# Reachable counts include the handler and each resolved helper once."
@@ -71,42 +84,45 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
             .unwrap();
             writeln!(output, "handlers:").unwrap();
         }
-        handler_names
+        let (names, kind) = match handler.target_kind {
+            HandlerTarget::Function => (&mut handler_names, "function"),
+            HandlerTarget::InlineBlock => (&mut inline_names, "inline block"),
+        };
+        names
             .entry(handler.target_pc)
             .or_default()
             .push(&handler.target_name);
+        let basis = match handler.basis {
+            DispatchBasis::AnchorHash => "verified Anchor hash",
+            DispatchBasis::InstructionLog => "instruction log",
+            DispatchBasis::DecodedVariant => "decoded variant and log",
+            DispatchBasis::MergedVariant => "merged enum variant",
+            DispatchBasis::CheckedVariant => "checked decoder result",
+            DispatchBasis::SplInterface => "SPL interface and log",
+            DispatchBasis::FormattedEnum => "enum formatter table",
+            DispatchBasis::AnchorSibling => "Anchor sibling",
+            DispatchBasis::InstructionData => "instruction data",
+            DispatchBasis::ComparisonChain => "comparison chain",
+        };
         writeln!(
             output,
-            "    {} (0x{}) -> pc {}",
+            "    {} (0x{}) -> {kind} pc {}  # dispatcher {}, branch {}, match block {}, {basis}, confidence {:.2}",
             handler.target_name,
             hex_bytes(&handler.discriminator),
-            handler.target_pc
+            handler.target_pc, handler.dispatcher_pc, handler.branch_pc, handler.match_block, handler.confidence
         )
         .unwrap();
         if let Some(effects) = &handler.effects {
             writeln!(output, "        direct: {}", render_counts(&effects.direct)).unwrap();
             writeln!(
                 output,
-                "        reachable: {} functions, {}",
+                "        reachable: {} function{}, {}",
                 effects.reachable_function_count,
+                plural(effects.reachable_function_count),
                 render_counts(&effects.reachable)
             )
             .unwrap();
-            for site in &effects.invocations {
-                writeln!(output, "        CPI site [{}] {}", site.pc, site.syscall).unwrap();
-                let requests = effects
-                    .wrapped_requests
-                    .iter()
-                    .filter(|r| r.pc == site.pc)
-                    .collect::<Vec<_>>();
-                if !requests.iter().any(|r| r.call_path == site.call_path) || site.action.is_some()
-                {
-                    render_invocation_path(&mut output, site);
-                }
-                for request in requests {
-                    render_invocation_path(&mut output, request);
-                }
-            }
+            render_invocations(&mut output, effects);
         }
     }
     writeln!(output).unwrap();
@@ -170,7 +186,7 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
     functions.sort_by_key(|function| {
         (
             !function.is_entrypoint,
-            !handler_names.contains_key(&function.start_pc),
+            function.handler_branch_pcs.is_empty(),
             function.start_pc,
         )
     });
@@ -186,7 +202,11 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
             .unwrap_or_default();
         writeln!(output, "{title}:  # pc {}{names}", function.start_pc).unwrap();
         for block in &function.blocks {
-            writeln!(output, "    block_{}:", block.start_pc).unwrap();
+            let names = inline_names
+                .get(&block.start_pc)
+                .map(|names| format!("  # inline handler ({})", names.join(", ")))
+                .unwrap_or_default();
+            writeln!(output, "    block_{}:{names}", block.start_pc).unwrap();
             for phi in &block.phis {
                 let sources = phi
                     .sources
@@ -219,12 +239,36 @@ pub fn render_pseudocode(program: &SemanticProgram) -> String {
     output
 }
 
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
 fn render_counts(counts: &OperationCounts) -> String {
     let adds = counts.by_mnemonic.get("add64").copied().unwrap_or_default();
-    let plural = |n| if n == 1 { "" } else { "s" };
     format!("{} instruction{}, {} ALU ({adds} add64), {} call{} ({} unresolved), {} CPI site{}, transfer requests (token={}, system={})",
         counts.instructions, plural(counts.instructions), counts.arithmetic, counts.calls, plural(counts.calls),
         counts.unresolved_calls, counts.cpi_calls, plural(counts.cpi_calls), counts.token_transfers, counts.system_transfers)
+}
+
+fn render_invocations(output: &mut String, effects: &HandlerEffects) {
+    for site in &effects.invocations {
+        writeln!(output, "        CPI site [{}] {}", site.pc, site.syscall).unwrap();
+        let requests = effects
+            .wrapped_requests
+            .iter()
+            .filter(|r| r.pc == site.pc)
+            .collect::<Vec<_>>();
+        if !requests.iter().any(|r| r.call_path == site.call_path) || site.action.is_some() {
+            render_invocation_path(output, site);
+        }
+        for request in requests {
+            render_invocation_path(output, request);
+        }
+    }
 }
 
 fn render_invocation_path(output: &mut String, site: &Invocation) {
@@ -288,11 +332,24 @@ fn render_annotation(output: &mut String, annotation: &SemanticAnnotation) {
             )
             .unwrap();
         }
+        AnnotationKind::InstructionDecode {
+            discriminator,
+            variant,
+            match_block,
+            dispatch_branch_pc,
+        } => {
+            let variant = variant
+                .map(|v| format!(" as variant {v}"))
+                .unwrap_or_default();
+            writeln!(output, "{indent}decode 0x{} in block_{match_block}{variant}, dispatched at pc {dispatch_branch_pc}",
+                hex_bytes(discriminator)).unwrap();
+        }
         AnnotationKind::InstructionDispatch {
             discriminator,
             discriminator_length,
             target_name,
             target_pc,
+            ..
         } => {
             writeln!(
                 output,

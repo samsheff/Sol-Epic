@@ -132,6 +132,32 @@ pub enum AccountConstraint {
     Address,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandlerTarget {
+    #[default]
+    Function,
+    InlineBlock,
+}
+
+/// Why a comparison was interpreted as dispatch. Only AnchorHash verifies
+/// a source-level instruction name against the observed discriminator.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchBasis {
+    AnchorHash,
+    InstructionLog,
+    DecodedVariant,
+    MergedVariant,
+    CheckedVariant,
+    FormattedEnum,
+    SplInterface,
+    AnchorSibling,
+    InstructionData,
+    #[default]
+    ComparisonChain,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnnotationKind {
@@ -146,7 +172,21 @@ pub enum AnnotationKind {
         name: String,
         match_block: usize,
     },
+    /// A wire tag decoded into an enum before a second dispatch.
+    InstructionDecode {
+        discriminator: Vec<u8>,
+        match_block: usize,
+        /// A concrete enum word, if the implementation uses one.
+        variant: Option<u64>,
+        dispatch_branch_pc: usize,
+    },
     InstructionDispatch {
+        #[serde(default)]
+        match_block: usize,
+        #[serde(default)]
+        target_kind: HandlerTarget,
+        #[serde(default)]
+        basis: DispatchBasis,
         discriminator: Vec<u8>,
         discriminator_length: u8,
         target_pc: usize,
@@ -373,6 +413,9 @@ pub struct SemanticFunction {
     pub name: String,
     pub is_entrypoint: bool,
     pub instruction_handlers: Vec<InstructionHandler>,
+    /// Branch PCs in the program-wide index which this function implements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handler_branch_pcs: Vec<usize>,
     pub effects: FunctionEffects,
     pub blocks: Vec<SemanticBlock>,
     pub total_low_operations: usize,
@@ -381,6 +424,16 @@ pub struct SemanticFunction {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InstructionHandler {
+    #[serde(default)]
+    pub dispatcher_pc: usize,
+    #[serde(default)]
+    pub branch_pc: usize,
+    #[serde(default)]
+    pub match_block: usize,
+    #[serde(default)]
+    pub target_kind: HandlerTarget,
+    #[serde(default)]
+    pub basis: DispatchBasis,
     pub effects: Option<HandlerEffects>,
     pub discriminator: Vec<u8>,
     pub discriminator_length: u8,
@@ -388,6 +441,15 @@ pub struct InstructionHandler {
     pub target_name: String,
     pub confidence: f32,
     pub evidence: Vec<AddressRange>,
+}
+
+impl InstructionHandler {
+    pub(super) fn implementation_pc(&self) -> usize {
+        match self.target_kind {
+            HandlerTarget::Function => self.target_pc,
+            HandlerTarget::InlineBlock => self.dispatcher_pc,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -432,6 +494,11 @@ pub struct SemanticProgram {
     pub schema_version: u32,
     pub sbpf_version: String,
     pub entrypoint_pc: usize,
+    #[serde(default)]
+    pub instruction_handlers: Vec<InstructionHandler>,
+    /// A starting point when there is no identified discriminator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint_effects: Option<HandlerEffects>,
     pub functions: Vec<SemanticFunction>,
     pub accounts: Vec<SemanticAccount>,
     pub inferred_structures: Vec<InferredStructure>,
@@ -447,6 +514,9 @@ pub struct FunctionSummary {
     pub block_count: usize,
     pub semantic_statement_count: usize,
     pub instruction_handlers: Vec<InstructionHandler>,
+    /// Branch PCs in the program-wide index which this function implements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handler_branch_pcs: Vec<usize>,
     pub effects: FunctionEffects,
     pub total_low_operations: usize,
     pub unknown_operations: usize,
@@ -457,6 +527,11 @@ pub struct FunctionIndex {
     pub counts: OperationCounts,
     pub sbpf_version: String,
     pub entrypoint_pc: usize,
+    #[serde(default)]
+    pub instruction_handlers: Vec<InstructionHandler>,
+    /// A starting point when there is no identified discriminator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint_effects: Option<HandlerEffects>,
     pub text_vm_address: u64,
     pub schema_version: u32,
     pub functions: Vec<FunctionSummary>,
@@ -468,6 +543,8 @@ impl SemanticProgram {
             counts: self.counts.clone(),
             sbpf_version: self.sbpf_version.clone(),
             entrypoint_pc: self.entrypoint_pc,
+            instruction_handlers: self.instruction_handlers.clone(),
+            entrypoint_effects: self.entrypoint_effects.clone(),
             text_vm_address: self.text_vm_address,
             schema_version: self.schema_version,
             functions: self
@@ -484,6 +561,7 @@ impl SemanticProgram {
                         .map(|block| block.statements.len())
                         .sum(),
                     instruction_handlers: function.instruction_handlers.clone(),
+                    handler_branch_pcs: function.handler_branch_pcs.clone(),
                     effects: function.effects.clone(),
                     total_low_operations: function.total_low_operations,
                     unknown_operations: function.unknown_operations,
@@ -516,7 +594,12 @@ pub fn build_semantic_ir(
         functions.push(build_semantic_function(&context, function, matches));
     }
 
-    let counts = summarize(&mut functions);
+    let (counts, entrypoint_effects) = summarize(&mut functions);
+    let instruction_handlers = functions
+        .iter()
+        .flat_map(|f| &f.instruction_handlers)
+        .cloned()
+        .collect();
     let accounts = collect_accounts(&functions);
     let inferred_structures = infer_structures(program);
     let total_low_operations = functions
@@ -534,6 +617,8 @@ pub fn build_semantic_ir(
         schema_version: SEMANTIC_IR_SCHEMA_VERSION,
         sbpf_version: program.sbpf_version.clone(),
         entrypoint_pc: program.entrypoint_pc,
+        instruction_handlers,
+        entrypoint_effects,
         functions,
         accounts,
         inferred_structures,
@@ -555,6 +640,9 @@ fn build_semantic_function(
         let annotation = recognition.statement;
         let pc = recognition.pc;
         if let AnnotationKind::InstructionDispatch {
+            match_block,
+            target_kind,
+            basis,
             discriminator,
             discriminator_length,
             target_pc,
@@ -562,6 +650,11 @@ fn build_semantic_function(
         } = &annotation.operation
         {
             instruction_handlers.push(InstructionHandler {
+                dispatcher_pc: function.start_pc,
+                branch_pc: pc,
+                match_block: *match_block,
+                target_kind: *target_kind,
+                basis: *basis,
                 effects: None,
                 discriminator: discriminator.clone(),
                 discriminator_length: *discriminator_length,
@@ -641,6 +734,7 @@ fn build_semantic_function(
         name: function.name.clone(),
         is_entrypoint: function.is_entrypoint,
         instruction_handlers,
+        handler_branch_pcs: Vec::new(),
         effects: FunctionEffects::from_blocks(function.start_pc, &blocks),
         blocks,
         total_low_operations,
@@ -802,7 +896,13 @@ pub fn semantic_expression(
     function: &LowFunction,
     expression: &Expression,
 ) -> SemanticExpression {
-    let layout = context.input_layouts.get(&function.start_pc);
+    if let Some(role) = context
+        .input_layouts
+        .get(&function.start_pc)
+        .and_then(|l| l.role(expression))
+    {
+        return role;
+    }
     match expression {
         Expression::Unknown { reason } => SemanticExpression::Unknown {
             reason: reason.clone(),
@@ -862,9 +962,6 @@ pub fn semantic_expression(
             signed: *signed,
         },
         Expression::Load { pc, address, width } => {
-            if let Some(role) = layout.and_then(|l| l.roles.get(pc)) {
-                return role.clone();
-            }
             let address = semantic_expression(context, function, address);
             match address {
                 SemanticExpression::InstructionDataPointer => SemanticExpression::InstructionData {

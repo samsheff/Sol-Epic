@@ -27,10 +27,12 @@ Pseudocode puts the entrypoint and recognized handler targets first.
   remains a branch. A call used to infer dispatch, an Anchor error, or a transfer
   remains a call. Evidence for an annotation can span instructions, functions
   and read-only data.
-- The validator walks the decoded stream and both IR layers in lockstep before
-  publishing files. It checks contiguous coverage, categories, operands for
-  arithmetic, call and branch targets, syscall hashes, ranges, and per-function
-  and program counts against the assembly. A mismatch fails the command.
+- Before publishing files, the validator compares the decoded stream with
+  both IR layers. It checks contiguous coverage, function and block boundaries,
+  control flow edges, arithmetic operands, moves, memory widths, base registers,
+  offsets, stored values, branch predicates and call targets. It also checks
+  syscall hashes, argument registers, operation kinds, evidence ranges and
+  instruction counts. A mismatch fails the command.
 - Unsupported instructions remain `unknown` with their operand fields. An
   unresolved call and an unknown syscall are counted separately. Complete
   opcode coverage gives no guarantee of complete high-level recognition.
@@ -61,11 +63,34 @@ original read, and a definition reference bounds expansion of large trees.
 
 `semantic_ir.json` contains the lifted statements, named syscall operations,
 inferred accounts and candidate structures. The input parser recognizer checks
-the callee's output stores to distinguish two observed Rust layouts. Roles bind
-to specific reads. Dispatch recognition groups comparisons by the origin of
-the instruction-data pointer. It uses eight-byte Anchor discriminators and
-checks candidate names against the SHA-256 prefix of `global:<name>`.
-Anchor's IDL and event-CPI cases have separate framework annotations.
+the callee's output stores to distinguish the two observed Rust Vec layouts.
+For `deserialize_into`, it checks the caller's account array, the four-word
+result and the relationship between the length, data and program ID.
+For the C SDK's `sol_deserialize`, it checks the copied account count and
+the same slice relationship at the offsets of `SolParameters`. It leaves
+the C account pointer untyped because `SolAccountInfo` has a different
+layout from Rust's `AccountInfo`.
+An entrypoint that forwards its inputs and returns a single callee's result
+can move either runtime input to a different register. The recognizer tracks
+the original registers through these calls only when the callee has a single
+direct caller. Roles bind to specific reads. The recognizer also checks the
+length word adjacent to the runtime instruction pointer. For an inlined
+account loop, it follows the zero-account path to the length at `input + 8`.
+If the compiler checks the length separately on each path, the corresponding
+cursor and length must come from matching predecessors.
+For programs that reject every nonzero account count, a direct load from
+`input + 8` can identify the instruction length. The count and length
+rejection edges must return immediately before the recognizer can treat
+`input + 16` as instruction data.
+
+Direct calls can pass data and length through registers, a pointer to
+stack arguments, or the caller's current `r10` on sBPF v1 and v2. Incoming
+roles must agree across all direct calls. A partial overwrite, a caller with
+an unknown argument, or a recursive dependency can prevent propagation.
+When a caller splits a prefix from the slice, the prefix argument retains its
+wire width. Its load must follow a sufficient length check. The other arguments
+must contain the original pointer advanced by that width and the corresponding
+shortened length. This avoids labeling comparisons on arbitrary scalar arguments.
 
 Account checks require a comparison, the corresponding error path, and a
 compatible field. A public-key comparison needs four distinct consecutive
@@ -74,6 +99,68 @@ requires multiple distinct recognized codes at a common callee. The custom
 error store pattern also requires a plausible Rust file and line in the observed
 layout. The recognizers can miss other compilation patterns. Structure types,
 account constraints, and source interpretations remain hypotheses.
+
+## Dispatch and implementations
+
+The program-wide `instruction_handlers` array is the ordered projection of
+all dispatcher-local handlers. `handler_branch_pcs` gives the reverse lookup
+on each implementing function. One comparison can select two arms and one
+function can implement multiple tags. Always retain the wire bytes with the
+branch PC. When the index is empty, `entrypoint_effects` gives an alternate
+starting point without inventing a discriminator.
+
+The dispatcher groups comparisons by the origin of the instruction-data
+pointer. It handles little-endian prefixes of one to eight bytes, including
+zero, partial-width comparisons, masks, equality lowered to a zero test,
+and contiguous multi-load comparisons. On a byte switch the recognizer
+evaluates prior comparisons on the same read along a unique predecessor
+chain. It promotes a remaining case only if one byte selects that edge and
+the destination has no other predecessor. A gap in a sparse switch can
+otherwise appear to be a handler at a shared error block.
+The first comparison can also filter candidates for a longer identifier.
+For a direct comparison on a typed instruction read, the validator extracts
+the relevant bytes from the handler index and checks that the comparison
+really selects the recorded edge, including operand order and integer casts.
+
+Anchor names require a matching SHA-256 prefix of `global:<name>` for
+`anchor_hash`. Reserved IDL and event-CPI branches have separate
+`framework_dispatch` annotations. A log in the selected arm, an Anchor
+sibling or a structural comparison chain has a distinct `basis`. For
+`formatted_enum`, recognition requires a bounded input byte, a saved
+formatter argument, matching name and length tables, a log and a switch
+on the reloaded byte. This local hypothesis assumes formatting preserves
+the slot. It never restores an invalidated spill to the general analysis.
+
+An unpacker can translate wire tags into a Rust enum with different numbering.
+The recognizer follows the matched edge through phi inputs to a final output
+store. It checks the caller's output slot, load width and comparisons leading
+to an instruction log. The unpacker receives `instruction_decode` and the
+processor receives `instruction_dispatch`. For SPL Token Metadata and Token
+Group it checks the complete interface signature, the caller's result check,
+the receiving function's enum read and its matching log set. Where concrete,
+the encoded values must select the expected log. One data-bearing variant
+can lack a literal enum tag. `spl_interface` records the inference without
+assigning a numeric variant. The validator checks the cross-function links
+and replays concrete caller comparisons before publishing either index.
+
+Two further forms occur with Borsh deserialization. In an inlined decoder
+the recognizer follows the incoming phi values at the processor switch.
+For a returned aggregate it checks the status store, the selected status edge,
+the adjacent enum field and both caller reads. It handles a shared `hor64`
+when v2 builds the status constant in two steps. Unit variants may use a
+range-checked instruction byte directly. Both forms require distinct processor
+arms for the whole recovered domain. An instruction log can supply a name.
+An ambiguous join leaves the original wire checks in place.
+
+If the matching edge only prepares arguments and forwards to one direct
+implementation, the handler targets that function. The validator follows
+the selected edge to the first call and checks its PC and target against
+the handler evidence. Arithmetic beyond slice setup, stores through non-stack
+pointers, syscalls, invoke wrappers, ambiguous calls and arm-specific
+post-call work keep the handler inline. The inline scope starts
+at `match_block`, follows successors including shared continuations, and stops
+at renewed dispatch. Its `inline_block_pcs` identifies the exact root blocks
+counted. The dispatcher's other blocks remain in the whole-function totals.
 
 ## Calls, paths and actions
 
@@ -95,7 +182,10 @@ read-only data on a unique predecessor path. It distinguishes C
 account metadata layouts. It checks the program ID, wire tag, payload length,
 and account-count compatibility when known. It can describe SPL Token and
 Token-2022 transfers, checked transfers, Token-2022 checked transfers with
-fees, and System Program transfers.
+fees, and System Program transfers. The validator cross-checks each decoded
+action against its program ID, account roles and applicable fields. For
+direct requests it also checks the tag, payload length, evidence and minimum
+account count when known.
 
 For shared Rust invoke helpers, `cpi/wrappers.rs` also checks preserved
 instruction arguments, conversion to the stable layout, copies of the program
@@ -122,10 +212,29 @@ cargo test --offline --test decompile
 cargo test --offline --test decompile -- --include-ignored
 ```
 
-The final command also compiles the Anchor corpus and requires
-`cargo-build-sbf` and its dependencies. The native tests use checked-in
+The final command compiles the Anchor corpus, the
+[Borsh program](test_cases/decompiler_borsh_dispatch/src/lib.rs) and the
+[C SDK fixture](test_cases/decompiler_c_dispatch/dispatch.c). It needs
+`cargo-build-sbf`, its dependencies, the Solana C SDK with platform tools,
+and Python 3.9 or newer. Set `SBF_SDK_PATH` to the SDK's `sbf` directory if
+it is outside the Solana CLI installation. Eleven C builds exercise inlining,
+optimization levels and sBPF versions. Only tag 1 should lead to the
+TransferChecked request. Four builds of a [second C fixture](test_cases/decompiler_c_dispatch/no_accounts.c)
+check dispatch without an account loop. Another 24 builds exercise Borsh dispatch with
+and without logs, separate decoding, or payloads across v0 through v2.
+The native tests use checked-in
 ELFs. Synthetic tests compare arithmetic results with the pinned sBPF
 interpreter and exercise conflicts, malformed evidence, wrapper ambiguity,
 recursion and unknown operations. CLI tests compare every statement with the
 text disassembly, independently traverse handler edges and check pseudocode
-coverage. The decompiler itself never executes the analyzed program.
+coverage. The stripped v3 test exercises called and inline arms with and
+without ELF labels. Dispatcher regressions include a 128-`add64` inline arm
+with a transfer in a helper, changed enum numbering, malformed formatter
+tables, and conflicting processor evidence. The decompiler itself never
+executes the analyzed program.
+
+The [independent verifier](scripts/check_decompile.py) reads a Solana LLVM
+listing and the ELF's relocation entries. It checks the JSON instructions and
+reconstructs the effects of each selected arm from the checked edges. See
+the [CLI guide](docs/src/cli/decompile.md#check-with-an-independent-disassembler)
+for the command and coverage limits.

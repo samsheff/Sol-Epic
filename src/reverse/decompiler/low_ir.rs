@@ -189,6 +189,83 @@ pub struct Condition {
     pub width: u8,
 }
 
+impl Condition {
+    /// Operand compared with a constant, before any integer cast. The
+    /// cast must be applied again when replaying the comparison.
+    pub(super) fn subject(&self) -> Option<&Expression> {
+        let e = match (&self.left, &self.right) {
+            (e, Expression::Constant { .. }) | (Expression::Constant { .. }, e) => e,
+            _ => return None,
+        };
+        match e {
+            Expression::Cast { value, .. } => Some(value),
+            _ => Some(e),
+        }
+    }
+
+    pub(super) fn test_subject(&self, subject: &Expression, value: u64) -> Option<bool> {
+        let apply = |e: &Expression| match e {
+            Expression::Cast {
+                value: inner,
+                width,
+                signed,
+            } if inner.as_ref() == subject => Some(cast_integer(value, *width, *signed)),
+            _ if e == subject => Some(value),
+            _ => None,
+        };
+        match (&self.left, &self.right) {
+            (e, Expression::Constant { value: n, .. }) => Some(self.compare(apply(e)?, *n)),
+            (Expression::Constant { value: n, .. }, e) => Some(self.compare(*n, apply(e)?)),
+            _ => None,
+        }
+    }
+
+    /// Evaluate a comparison of one specific read with a known constant.
+    /// Signed jump operands are interpreted at the encoded jump width.
+    pub(super) fn test_load(&self, pc: usize, value: u64) -> Option<bool> {
+        let subject = self.subject()?;
+        match subject {
+            Expression::Load { pc: read, .. } if *read == pc => self.test_subject(subject, value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn compare(&self, left: u64, right: u64) -> bool {
+        let (a, b, sa, sb) = if self.width == 32 {
+            (
+                left as u32 as u64,
+                right as u32 as u64,
+                left as i32 as i64,
+                right as i32 as i64,
+            )
+        } else {
+            (left, right, left as i64, right as i64)
+        };
+        use ComparisonOperator::*;
+        match self.operator {
+            Equal => a == b,
+            NotEqual => a != b,
+            GreaterThan => a > b,
+            GreaterOrEqual => a >= b,
+            LessThan => a < b,
+            LessOrEqual => a <= b,
+            SignedGreaterThan => sa > sb,
+            SignedGreaterOrEqual => sa >= sb,
+            SignedLessThan => sa < sb,
+            SignedLessOrEqual => sa <= sb,
+            BitSet => a & b != 0,
+        }
+    }
+}
+
+pub(super) fn cast_integer(value: u64, width: u8, signed: bool) -> u64 {
+    if signed {
+        ((value << (64 - width)) as i64 >> (64 - width)) as u64
+    } else {
+        value & (u64::MAX >> (64 - width))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CallTarget {
@@ -313,6 +390,24 @@ pub struct LowFunction {
     pub blocks: Vec<LowBasicBlock>,
 }
 
+impl LowFunction {
+    pub(super) fn block(&self, pc: usize) -> Option<&LowBasicBlock> {
+        self.blocks
+            .binary_search_by_key(&pc, |b| b.start_pc)
+            .ok()
+            .map(|i| &self.blocks[i])
+    }
+
+    /// Find the block containing a slot, including the second slot of an lddw.
+    pub(super) fn block_containing(&self, pc: usize) -> Option<&LowBasicBlock> {
+        if pc >= self.end_pc {
+            return None;
+        }
+        let end = self.blocks.partition_point(|b| b.start_pc <= pc);
+        self.blocks[..end].last()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RodataRegion {
     pub vm_address: u64,
@@ -327,6 +422,15 @@ pub struct LowProgram {
     pub entrypoint_pc: usize,
     pub rodata: RodataRegion,
     pub functions: Vec<LowFunction>,
+}
+
+impl LowProgram {
+    pub(super) fn function(&self, pc: usize) -> Option<&LowFunction> {
+        self.functions
+            .binary_search_by_key(&pc, |f| f.start_pc)
+            .ok()
+            .map(|i| &self.functions[i])
+    }
 }
 
 pub fn build_low_ir<C: ContextObject>(

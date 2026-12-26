@@ -1,6 +1,12 @@
+mod dispatch;
+use dispatch::InstructionDispatcherRecognizer;
+mod input;
+use input::ProgramInputRecognizer;
+pub use input::{program_input_layouts, ProgramInputLayout};
+
 use super::low_ir::{
-    AddressRange, BinaryOperator, CallTarget, ComparisonOperator, Expression, LowFunction,
-    LowOperation, LowProgram, MemoryWidth,
+    AddressRange, CallTarget, ComparisonOperator, Expression, LowFunction, LowOperation,
+    LowProgram, MemoryWidth,
 };
 use super::semantic::{
     semantic_expression, AccountConstraint, AccountField, AccountReference, AnnotationKind,
@@ -8,12 +14,6 @@ use super::semantic::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-
-pub struct ProgramInputLayout {
-    call_pc: usize,
-    evidence: Vec<AddressRange>,
-    pub roles: BTreeMap<usize, SemanticExpression>,
-}
 
 pub struct RecognizerContext<'a> {
     pub program: &'a LowProgram,
@@ -61,387 +61,17 @@ pub trait Recognizer {
 
 pub fn default_recognizers(context: &RecognizerContext) -> Vec<Box<dyn Recognizer>> {
     let converters = error_converters(context.program);
+    let wrappers = super::cpi::CpiWrapperRecognizer::new(context.program);
+    let dispatcher = InstructionDispatcherRecognizer::new(context, &wrappers);
     vec![
         Box::new(ProgramInputRecognizer),
-        Box::new(super::cpi::CpiWrapperRecognizer::new(context.program)),
-        Box::new(InstructionDispatcherRecognizer {
-            names: anchor_instruction_names(context),
-        }),
+        Box::new(wrappers),
+        Box::new(dispatcher),
         Box::new(AccountConstraintRecognizer {
             converters: converters.clone(),
         }),
         Box::new(AnchorErrorRecognizer { converters }),
     ]
-}
-
-/// Older Rust builds return (program_id, accounts, instruction_data).
-/// Other builds put the 24-byte Vec first. Require the parser's output
-/// stores and the computed program-ID pointer before choosing a layout.
-fn parser_layout(parser: &LowFunction) -> Option<(i64, Vec<AddressRange>)> {
-    let is_add = |e: &Expression| {
-        matches!(
-            e,
-            Expression::Binary {
-                operator: BinaryOperator::Add,
-                width: 64,
-                ..
-            }
-        )
-    };
-    let mut candidates = parser.blocks.iter().filter_map(|block| {
-        if !matches!(
-            block.instructions.last()?.operation,
-            LowOperation::Return { .. }
-        ) {
-            return None;
-        }
-        let mut fields = BTreeMap::new();
-        let mut output = None;
-        for instruction in &block.instructions {
-            let LowOperation::Store {
-                address,
-                value,
-                width: MemoryWidth::U64,
-            } = &instruction.operation
-            else {
-                continue;
-            };
-            let (base, offset) = match address {
-                Expression::Address { base, offset } => (base.as_ref(), *offset),
-                Expression::StackAddress { .. } => continue,
-                _ => (address, 0),
-            };
-            if output.get_or_insert(base) != &base
-                || fields
-                    .insert(offset, (value, instruction.range()))
-                    .is_some()
-            {
-                return None;
-            }
-        }
-        let base = output?;
-        if base != &Expression::register(1) {
-            let Expression::Load {
-                address,
-                width: MemoryWidth::U64,
-                ..
-            } = base
-            else {
-                return None;
-            };
-            if !matches!(address.as_ref(), Expression::StackAddress { .. })
-                || !parser.blocks.first()?.instructions.iter().any(|i| {
-                    matches!(&i.operation,
-                    LowOperation::Store { address: spill, value, width: MemoryWidth::U64 }
-                    if spill == address.as_ref() && value == &Expression::register(1))
-                })
-            {
-                return None;
-            }
-        }
-        if fields.keys().copied().ne([0, 8, 16, 24, 32, 40])
-            || !is_add(fields[&32].0)
-            || !matches!(
-                fields[&40].0,
-                Expression::Load {
-                    width: MemoryWidth::U64,
-                    ..
-                }
-            )
-        {
-            return None;
-        }
-        let program_id = match (is_add(fields[&0].0), is_add(fields[&24].0)) {
-            (true, false) => 0,
-            (false, true) => 24,
-            _ => return None,
-        };
-        Some((
-            program_id,
-            fields.values().map(|(_, range)| *range).collect(),
-        ))
-    });
-    let candidate = candidates.next()?;
-    candidates.next().is_none().then_some(candidate)
-}
-
-pub fn program_input_layouts(program: &LowProgram) -> BTreeMap<usize, ProgramInputLayout> {
-    let mut result = BTreeMap::new();
-    let Some(entry) = program.functions.iter().find(|f| f.is_entrypoint) else {
-        return result;
-    };
-    let instructions = || entry.blocks.iter().flat_map(|block| &block.instructions);
-    for call in instructions() {
-        let LowOperation::Call {
-            target: CallTarget::Function { pc, .. },
-            arguments,
-            ..
-        } = &call.operation
-        else {
-            continue;
-        };
-        let [Expression::StackAddress { offset: base }, input, ..] = arguments.as_slice() else {
-            continue;
-        };
-        if input != &Expression::register(1) {
-            continue;
-        }
-        let Some(parser) = program.functions.iter().find(|f| f.start_pc == *pc) else {
-            continue;
-        };
-        let Some((program_id, evidence)) = parser_layout(parser) else {
-            continue;
-        };
-        let mut layout = ProgramInputLayout {
-            call_pc: call.address.pc,
-            evidence,
-            roles: BTreeMap::new(),
-        };
-        for load in instructions() {
-            let LowOperation::Load {
-                address: Expression::StackAddress { offset },
-                width: MemoryWidth::U64,
-                ..
-            } = &load.operation
-            else {
-                continue;
-            };
-            let role = match offset.checked_sub(*base) {
-                Some(n) if n == program_id => SemanticExpression::ProgramId,
-                Some(8) => SemanticExpression::AccountsPointer,
-                Some(16) if program_id == 24 => SemanticExpression::AccountCount,
-                Some(24) if program_id == 0 => SemanticExpression::AccountCount,
-                Some(32) => SemanticExpression::InstructionDataPointer,
-                Some(40) => SemanticExpression::InstructionDataLength,
-                _ => continue,
-            };
-            // Associate the role with this particular read, never every later
-            // use of the same stack offset (e.g. a Result returned by dispatch).
-            let valid = super::cpi::preceding(entry, load.address.pc)
-                .into_iter()
-                .rev()
-                .find(|i| match &i.operation {
-                    LowOperation::Store {
-                        address: Expression::StackAddress { offset: start },
-                        width,
-                        ..
-                    } => {
-                        *start < offset.saturating_add(8)
-                            && start.saturating_add(i64::from(width.bytes())) > *offset
-                    }
-                    LowOperation::Call { .. }
-                    | LowOperation::Syscall { .. }
-                    | LowOperation::Store { .. }
-                    | LowOperation::Unknown { .. } => true,
-                    _ => false,
-                });
-            if valid.is_some_and(|i| i.address.pc == layout.call_pc) {
-                layout.roles.insert(load.address.pc, role);
-            }
-        }
-        if !layout.roles.is_empty() {
-            result.insert(entry.start_pc, layout);
-            break;
-        }
-    }
-    result
-}
-
-struct ProgramInputRecognizer;
-
-impl Recognizer for ProgramInputRecognizer {
-    fn recognize(&self, context: &RecognizerContext, function: &LowFunction) -> Vec<Recognition> {
-        let Some(layout) = context.input_layouts.get(&function.start_pc) else {
-            return Vec::new();
-        };
-        let Some((block, instruction)) = find_instruction(function, layout.call_pc) else {
-            return Vec::new();
-        };
-        let mut recognized = recognition(
-            block,
-            instruction.range(),
-            instruction.address.pc,
-            AnnotationKind::ParseProgramInput,
-            0.98,
-            "program_input",
-        );
-        recognized
-            .statement
-            .evidence
-            .extend_from_slice(&layout.evidence);
-        vec![recognized]
-    }
-}
-
-struct InstructionDispatcherRecognizer {
-    names: BTreeMap<u64, String>,
-}
-
-impl Recognizer for InstructionDispatcherRecognizer {
-    fn recognize(&self, context: &RecognizerContext, function: &LowFunction) -> Vec<Recognition> {
-        // Group checks by the data-pointer load. A verified Anchor name
-        // supports sibling branches even when their logs were stripped.
-        // Unrelated comparisons in this function do not qualify.
-        #[derive(Default)]
-        struct Group {
-            supported: bool,
-            discriminators: BTreeSet<u64>,
-            targets: BTreeSet<usize>,
-            matches: Vec<Recognition>,
-        }
-
-        let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
-        for block in &function.blocks {
-            for instruction in &block.instructions {
-                let LowOperation::Branch {
-                    condition,
-                    taken,
-                    fallthrough,
-                } = &instruction.operation
-                else {
-                    continue;
-                };
-                let Some((origin, value)) = discriminator_comparison(condition) else {
-                    continue;
-                };
-                if condition.width != 64 || value == 0 || taken == fallthrough {
-                    continue;
-                }
-                let match_block = match condition.operator {
-                    ComparisonOperator::Equal => *taken,
-                    ComparisonOperator::NotEqual => *fallthrough,
-                    _ => continue,
-                };
-                let group = groups.entry(origin).or_default();
-                group.supported |=
-                    context
-                        .input_layouts
-                        .get(&function.start_pc)
-                        .is_some_and(|layout| {
-                            matches!(
-                                layout.roles.get(&origin),
-                                Some(SemanticExpression::InstructionDataPointer)
-                            )
-                        });
-                // anchor_lang::{idl::IDL_IX_TAG, event::EVENT_IX_TAG_LE}.
-                // Keep the matching branch even if the framework arm has no
-                // call. Its first call need not be an application handler.
-                let reserved = match value {
-                    0x0a69_e9a7_78bc_f440 => Some("anchor_idl"),
-                    0x1d9a_cb51_2ea5_45e4 => Some("anchor_event_cpi"),
-                    _ => None,
-                };
-                if let Some(name) = reserved {
-                    group.supported = true;
-                    group.matches.push(recognition(
-                        block.start_pc,
-                        instruction.range(),
-                        instruction.address.pc,
-                        AnnotationKind::FrameworkDispatch {
-                            discriminator: value.to_le_bytes().to_vec(),
-                            name: name.into(),
-                            match_block,
-                        },
-                        0.99,
-                        "anchor_framework",
-                    ));
-                    continue;
-                }
-                let Some((target_pc, fallback, call)) =
-                    resolve_dispatch_target(function, match_block)
-                else {
-                    continue;
-                };
-                let name = self.names.get(&value);
-                let mut item = recognition(
-                    block.start_pc,
-                    instruction.range(),
-                    instruction.address.pc,
-                    AnnotationKind::InstructionDispatch {
-                        discriminator: value.to_le_bytes().to_vec(),
-                        discriminator_length: 8,
-                        target_pc,
-                        target_name: name.cloned().unwrap_or(fallback),
-                    },
-                    if name.is_some() { 0.99 } else { 0.65 },
-                    "instruction_dispatcher",
-                );
-                item.statement.evidence.push(call);
-                group.supported |= name.is_some();
-                group.discriminators.insert(value);
-                group.targets.insert(target_pc);
-                group.matches.push(item);
-            }
-        }
-        let mut matches = groups
-            .into_values()
-            .filter(|group| {
-                group.supported || (group.discriminators.len() >= 2 && group.targets.len() >= 2)
-            })
-            .flat_map(|group| group.matches)
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|item| item.pc);
-        matches
-    }
-}
-
-fn discriminator_comparison(condition: &super::low_ir::Condition) -> Option<(usize, u64)> {
-    // The first eight bytes must be read through a loaded pointer, which
-    // excludes adjacent word comparisons on the program ID argument.
-    let (address, value) = match (&condition.left, &condition.right) {
-        (
-            Expression::Load {
-                address,
-                width: MemoryWidth::U64,
-                ..
-            },
-            Expression::Constant { value, .. },
-        )
-        | (
-            Expression::Constant { value, .. },
-            Expression::Load {
-                address,
-                width: MemoryWidth::U64,
-                ..
-            },
-        ) => (address, *value),
-        _ => return None,
-    };
-    let Expression::Load {
-        pc,
-        width: MemoryWidth::U64,
-        ..
-    } = address.as_ref()
-    else {
-        return None;
-    };
-    Some((*pc, value))
-}
-
-fn resolve_dispatch_target(
-    function: &LowFunction,
-    mut pc: usize,
-) -> Option<(usize, String, AddressRange)> {
-    for _ in 0..=4 {
-        let index = function
-            .blocks
-            .binary_search_by_key(&pc, |b| b.start_pc)
-            .ok()?;
-        let block = &function.blocks[index];
-        for instruction in &block.instructions {
-            if let LowOperation::Call { target, .. } = &instruction.operation {
-                let CallTarget::Function { pc, name } = target else {
-                    return None;
-                };
-                return Some((*pc, name.clone(), instruction.range()));
-            }
-        }
-        let [next] = block.successors.as_slice() else {
-            break;
-        };
-        pc = *next;
-    }
-    None
 }
 
 fn anchor_instruction_names(context: &RecognizerContext) -> BTreeMap<u64, String> {
@@ -811,11 +441,7 @@ fn direct_error(
     converters: &BTreeSet<usize>,
 ) -> Option<(u64, AddressRange)> {
     for _ in 0..=4 {
-        let index = function
-            .blocks
-            .binary_search_by_key(&block_pc, |b| b.start_pc)
-            .ok()?;
-        let block = &function.blocks[index];
+        let block = function.block(block_pc)?;
         for instruction in &block.instructions {
             match &instruction.operation {
                 LowOperation::Return {
@@ -1196,13 +822,12 @@ fn find_instruction(
     function: &LowFunction,
     pc: usize,
 ) -> Option<(usize, &super::low_ir::LowInstruction)> {
-    function.blocks.iter().find_map(|block| {
-        block
-            .instructions
-            .iter()
-            .find(|instruction| instruction.address.pc == pc)
-            .map(|instruction| (block.start_pc, instruction))
-    })
+    let block = function.block_containing(pc)?;
+    let instruction = block
+        .instructions
+        .binary_search_by_key(&pc, |i| i.address.pc)
+        .ok()?;
+    Some((block.start_pc, &block.instructions[instruction]))
 }
 
 #[cfg(test)]

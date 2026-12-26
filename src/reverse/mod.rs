@@ -21,7 +21,7 @@ pub mod utils;
 
 use cfg::*;
 use disass::disassemble_wrapper;
-use log::{debug, error};
+use log::{debug, error, warn};
 use solana_sbpf::{
     ebpf, elf::Executable, program::BuiltinProgram, static_analysis::Analysis, vm::Config,
 };
@@ -265,24 +265,27 @@ fn complete_control_flow(executable: &Executable<TestContextObject>, analysis: &
     analysis.inter_basic_block_data_flow(outputs);
 }
 
-// In the pinned loader, strict ELF label loading assumes that .symtab and
-// .strtab exist. Stripped V3+ programs are valid without either table.
+// The pinned loader requires .symtab and .strtab for strict (v3+) labels.
+// Its legacy label reader also rejects Rust names of 64 bytes or longer.
+// Only preflight optional symbols. Relocations and dynamic symbols must
+// still pass the ordinary loader checks even if labeling is disabled.
 fn supports_labels(bytes: &[u8]) -> bool {
     use solana_sbpf::elf_parser::Elf64;
-    if !Elf64::parse_file_header(bytes).is_ok_and(|(_, h)| h.e_flags >= 3) {
-        return true;
-    }
+    let strict = Elf64::parse_file_header(bytes).is_ok_and(|(_, h)| h.e_flags >= 3);
     let Ok(elf) = Elf64::parse(bytes) else {
-        return false;
+        return !strict;
     };
     let Ok(Some(symbols)) = elf.symbol_table() else {
-        return false;
+        return !strict;
     };
-    symbols.iter().any(|s| s.is_function())
-        && symbols
-            .iter()
-            .filter(|s| s.is_function())
-            .all(|s| elf.symbol_name(s.st_name).is_ok())
+    if symbols
+        .iter()
+        .any(|s| s.is_function() && elf.symbol_name(s.st_name).is_err())
+    {
+        warn!("ELF function names exceed the loader's limits or are unreadable. Using generated labels.");
+        return false;
+    }
+    !strict || symbols.iter().any(|s| s.is_function())
 }
 
 pub(crate) fn load_executable(
@@ -327,29 +330,28 @@ mod tests {
     fn reverse_writes_disassembly_and_cfg_in_both_label_modes() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("test_cases/base_sbf_addition_checker/bytecodes");
-        for (name, labeling) in [
-            ("addition_checker.so", true),
-            ("addition_checker_sbpf_solana.so", false),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let out = directory.path();
-            analyze_program(
-                ReverseOutputMode::DisassemblyAndCFG(out.display().to_string()),
-                root.join(name).display().to_string(),
-                labeling,
-                false,
-                false,
-            )
-            .unwrap();
-            let disassembly = fs::read_to_string(out.join("disassembly.out")).unwrap();
-            assert!(disassembly.contains("b\"You win!\""));
-            assert!(!disassembly.lines().any(|line| line.trim() == "call"));
-            assert!(fs::read_to_string(out.join("cfg.dot"))
-                .unwrap()
-                .contains("entrypoint"));
-            assert!(fs::read_to_string(out.join("immediate_data_table.out"))
-                .unwrap()
-                .contains("You win!"));
+        for name in ["addition_checker.so", "addition_checker_sbpf_solana.so"] {
+            for labeling in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let out = directory.path();
+                analyze_program(
+                    ReverseOutputMode::DisassemblyAndCFG(out.display().to_string()),
+                    root.join(name).display().to_string(),
+                    labeling,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let disassembly = fs::read_to_string(out.join("disassembly.out")).unwrap();
+                assert!(disassembly.contains("b\"You win!\""));
+                assert!(!disassembly.lines().any(|line| line.trim() == "call"));
+                assert!(fs::read_to_string(out.join("cfg.dot"))
+                    .unwrap()
+                    .contains("entrypoint"));
+                assert!(fs::read_to_string(out.join("immediate_data_table.out"))
+                    .unwrap()
+                    .contains("You win!"));
+            }
         }
     }
 }

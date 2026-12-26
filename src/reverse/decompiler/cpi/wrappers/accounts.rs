@@ -2,52 +2,13 @@
 //! Vec<AccountMeta>. A role alone is insufficient evidence of an account.
 
 use super::{
-    all_sources, constant, dominates, instructions, last_store, load_from, stack, AddressRange,
-    Expression, LowFunction, LowInstruction, LowOperation, MemoryWidth,
+    all_sources, constant, dominates, instructions, last_store, load_from, stack, unique_spill,
+    AddressRange, Expression, LowFunction, LowInstruction, LowOperation,
 };
 use crate::reverse::decompiler::{
     cpi::{TransferAccount, TransferRole},
     semantic::SemanticExpression,
 };
-
-/// Accept a single, full-width reaching definition. Competing writes or
-/// partial reuse of this spill make it unsuitable for naming an account.
-pub(super) fn unique_spill<'a>(
-    builder: &'a LowFunction,
-    read: &Expression,
-) -> Option<(&'a LowInstruction, &'a Expression)> {
-    let Expression::Load {
-        pc,
-        address,
-        width: MemoryWidth::U64,
-    } = read
-    else {
-        return None;
-    };
-    let slot = stack(address)?;
-    let mut stores = instructions(builder).filter_map(|i| {
-        let LowOperation::Store {
-            address,
-            width,
-            value,
-        } = &i.operation
-        else {
-            return None;
-        };
-        let offset = stack(address)?;
-        (offset < slot.checked_add(8)? && offset.checked_add(i64::from(width.bytes()))? > slot)
-            .then_some((i, offset, width, value))
-    });
-    let (store, offset, width, value) = stores.next()?;
-    if stores.next().is_some()
-        || offset != slot
-        || *width != MemoryWidth::U64
-        || !dominates(builder, store.address.pc, *pc)
-    {
-        return None;
-    }
-    Some((store, value))
-}
 
 struct Write<'a> {
     insn: &'a LowInstruction,

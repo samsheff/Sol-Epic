@@ -10,8 +10,9 @@ cargo run --release -- decompile \
   --out-dir ./out
 ```
 
-Add `--labeling` to use ELF symbols where available. Stripped functions get names
-such as `function_308`. Set `RUST_LOG=sol_azy=info` for a CLI summary. A load,
+Add `--labeling` to use ELF symbols where available. Stripped programs and
+programs whose optional function names exceed the loader's limits use generated
+labels such as `function_308`. Set `RUST_LOG=sol_azy=info` for a CLI summary. A load,
 coverage, or output error returns a nonzero status. Use a fresh output directory
 or check the exit status before reading results from a previous run.
 
@@ -61,9 +62,55 @@ loaded program. A line number or raw ELF byte offset does not identify a PC.
 ### Check with an independent disassembler
 
 Sol-Azy shares its decoder between `reverse` and `decompile`. For a second
-decoder, use the Solana platform tools' `llvm-objdump`. This command selects
-the legacy sBPF instruction set for the checked-in addition example. It should
-print `192`.
+decoder, run the repository's verification script with the same ELF and
+output directory. It needs Python 3.9 or newer and the Solana platform tools'
+`llvm-objdump`. Omit `--llvm-objdump` if that binary is on your `PATH`.
+
+```sh
+python3 scripts/check_decompile.py \
+  test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so ./out \
+  --llvm-objdump /path/to/platform-tools/llvm/bin/llvm-objdump
+```
+
+The verifier prints JSON totals on success. A mismatch or unsupported listing
+returns a nonzero status. It checks instruction coverage, opcodes, VM ranges,
+ALU operands, memory operands in the assembly, immediate values, call targets,
+branch predicates and destinations, syscall IDs and operation kinds.
+It replays direct comparisons on identified instruction bytes and on
+concrete enum variants. It follows the selected edge to each called
+implementation, then walks the selected blocks and
+calls to check both JSON indexes, including the transfer counts and CPI paths.
+It uses the IR's handler annotations and decoded requests for those checks.
+It cannot prove every discriminator was found, every payload was decoded,
+or a transfer succeeded.
+
+Use an ELF with a named `.text` section and an instruction set supported by
+your platform tools. The verifier reads ELF64 call and address relocations
+directly. This accounts for older EM_BPF files where LLVM prints an unknown
+relocation type and for v2 addresses split between `mov32` and `hor64`.
+Strict v3 and v4 ELFs use static syscall IDs. The decompiler also accepts
+some sectionless programs that LLVM cannot list.
+
+To run the end-to-end C SDK regressions, install the Solana CLI with its C SDK
+and platform tools. If the SDK lives elsewhere, set `SBF_SDK_PATH` to its
+`sbf` directory. Eleven builds check that only tag 1 reaches a token transfer.
+Four builds of a second program take no accounts. Only tag 2 multiplies its
+input, and tags 2 and 7 share a return-data call.
+
+```sh
+cargo test --test decompile c_sdk_dispatch -- --ignored
+```
+
+With `cargo-build-sbf` installed, the Borsh regression builds 24 programs
+across sBPF v0, v1 and v2. It varies logging, payloads and inlining. Only
+`Update` should multiply its input, and `Init` should skip the return-data call.
+
+```sh
+cargo test --test decompile borsh_handlers_start_in_the_selected_processor_arm -- --ignored
+```
+
+To count just `add64` by hand, this command selects the legacy sBPF
+instruction set for the checked-in addition example. It should print `192`.
 
 ```sh
 llvm-objdump --triple=sbf-solana-solana --mcpu=generic -d \
@@ -100,13 +147,14 @@ appear in the listing and can have other incoming paths.
 
 ## Follow a handler
 
-The following queries are useful on an Anchor program such as the repository's
-`decompiler_anchor_corpus`. A program without recognized dispatch still has
-all of its function summaries and statements.
+Start with the **top-level** `instruction_handlers` array in either
+`functions.json` or `semantic_ir.json`. For an example with nine handlers,
+use the repository's `decompiler_anchor_corpus`.
 
 ```sh
-jq '.functions[].instruction_handlers[] | {
-  name: .target_name, pc: .target_pc, confidence,
+jq '.instruction_handlers[] | {
+  name: .target_name, discriminator, basis, confidence,
+  dispatcher_pc, branch_pc, match_block, target_kind, target_pc,
   direct_add64: (.effects.direct.by_mnemonic.add64 // 0),
   reachable_add64: (.effects.reachable.by_mnemonic.add64 // 0),
   cpi_sites: .effects.reachable.cpi_calls,
@@ -115,29 +163,118 @@ jq '.functions[].instruction_handlers[] | {
 }' out/functions.json
 ```
 
+The `discriminator` array contains bytes in wire order. A tag of `[0]` is
+valid. Find the comparison at `branch_pc` in the function at `dispatcher_pc`.
+Its matching successor is `match_block`. Two tags can select opposite edges
+of a single comparison, so use the tag and branch together when looking up a
+handler.
+
+| `target_kind` | Where to read the implementation | What `effects.direct` counts |
+| --- | --- | --- |
+| `function` | Function starting at `target_pc` | All instructions in that function |
+| `inline_block` | Block starting at `target_pc` inside `dispatcher_pc` | Blocks listed in `effects.inline_block_pcs`, including reachable shared continuations |
+
+The dispatcher's local `functions[].instruction_handlers` array is retained
+for existing consumers. A separate implementation often has an empty local
+array. Its `handler_branch_pcs` link to the program-wide index. These queries
+locate implementations and print only the selected blocks of the first
+inline arm, if one exists.
+
+```sh
+jq '.functions[] | select((.handler_branch_pcs // []) | length > 0)
+  | {start_pc, name, handler_branch_pcs}' out/functions.json
+
+jq 'first(.instruction_handlers[] | select(.target_kind == "inline_block")) as $h
+  | .functions[] | select(.start_pc == $h.dispatcher_pc) | .blocks[]
+  | .start_pc as $pc | select($h.effects.inline_block_pcs | index($pc))
+  | .statements[] | {pc, assembly, operation}' out/semantic_ir.json
+```
+
+If the array is empty, inspect `entrypoint_effects`. The addition example
+handles a single input without a recognized tag. Other programs may use a
+dispatch pattern the decompiler cannot prove. The entrypoint summary still
+exposes reachable arithmetic, CPI sites and transfer requests.
+
+```sh
+jq 'select(.instruction_handlers == []) | {entrypoint_pc,
+  reachable: .entrypoint_effects.reachable,
+  invocations: .entrypoint_effects.invocations,
+  requests: .entrypoint_effects.wrapped_requests}' out/functions.json
+```
+
+### Interpret the evidence
+
+The decompiler follows instruction data through direct forwarding calls,
+including thin wrappers around the entrypoint. It recognizes the standard
+Rust parser, the caller-provided account array used by
+`entrypoint_no_alloc!`, the C SDK's `sol_deserialize`, and observed Pinocchio
+layouts. For programs that reject all accounts, the decompiler can also
+recognize the serialized length and data at input offsets 8 and 16 after
+checking the account-count and length branches.
+A caller can also pass the tag and the remaining slice separately.
+For that pattern the evidence includes the original prefix read, length check
+and call. The pointer must advance and the length must shrink by the tag's
+width. An ambiguous caller, overwritten slice, or unfamiliar parser can
+leave the input unidentified.
+
+| `basis` | Evidence |
+| --- | --- |
+| `anchor_hash` | The eight wire bytes match the SHA-256 prefix for the candidate Anchor name. |
+| `instruction_log` | The selected arm or its callee logs `Instruction: Name`. A log can be misleading. |
+| `instruction_data` | The comparison reads an identified instruction prefix. Prior comparisons can leave only one possible byte on an edge into a distinct arm. |
+| `decoded_variant` | An unpacker writes a concrete enum value, and the caller's comparisons lead to a logged arm. |
+| `merged_variant` | Inlined parsing paths meet at a phi. Each wire tag selects a concrete value and a distinct processor arm. |
+| `checked_variant` | The caller checks a returned status and switches on a separate enum field. The value comes from the decoder's output store. |
+| `spl_interface` | A complete set of SPL Token Metadata or Token Group identifiers, a checked decoder result, and the receiving processor's logs agree. |
+| `formatted_enum` | A bounded wire byte indexes an enum formatter's name and length tables before a switch on the reloaded slot. This assumes the formatter preserves that byte. |
+| `anchor_sibling` | Another comparison on the same input has a verified Anchor name or reserved framework tag. |
+| `comparison_chain` | A weaker structural match on distinct wide constants with distinct callees. Input provenance is unknown. |
+
+For a two-stage dispatch, `instruction_decode` records the wire check and
+points to the processor's `dispatch_branch_pc`. The wire bytes can differ
+from the Rust `variant`. A null `variant` means there is no asserted numeric
+enum value. A single range check can accept several tag bytes. Sol-Azy
+separates them when the decoder returns that byte unchanged and the caller
+selects a distinct arm for every accepted value. A name such as `block_169`
+identifies a destination whose source name is unknown.
+
+The handler's effects start at the selected processor arm. Inspect the
+decoder separately for parsing work and rejection paths. This query follows
+the first decoded tag through both stages.
+
+```sh
+jq 'first(.functions[].blocks[].statements[] | .annotations[]?
+    | select(.operation.kind == "instruction_decode")) as $d
+  | .instruction_handlers[]
+  | select(.branch_pc == $d.operation.dispatch_branch_pc
+           and .discriminator == $d.operation.discriminator)
+  | {wire: .discriminator, variant: $d.operation.variant,
+     decoder_block: $d.block, branch_pc, target_pc, target_name, basis}' out/semantic_ir.json
+```
+
 - Each function's `effects.counts` covers its own instructions. Its
   `effects.direct_calls` lists resolved call PCs and target function PCs.
   Use `effects.unresolved_call_pcs` to locate calls without a resolved target.
   For `callx`, `operation.target.register` identifies the encoded register and
   `operation.target_value` shows its value before the call. Follow a load's
   `pc` to inspect the read that supplied the function pointer.
-- The dispatcher's `instruction_handlers[]` names the target and records the
-  discriminator bytes in wire order. `effects.direct` counts that target.
-  `effects.reachable` also includes each resolved helper once, even through
-  recursion or repeated calls. See `reachable_function_pcs` for the exact set.
+- `effects.reachable` includes each resolved helper once, even through recursion
+  or repeated calls. For an inline arm, `reachable_function_pcs` includes the
+  dispatcher but only the listed inline blocks contribute its instructions.
 - Reachable counts cover potential paths, including error paths. A branch may
   never execute. Indirect or missing targets in `unresolved_calls` can hide
   further effects. Adding several handlers' totals can double-count shared code.
-- Verified Anchor name hashes support names. Stripped siblings can have
-  lower-confidence generated names. Reserved IDL and event-CPI branches carry
+- Reserved Anchor IDL and event-CPI branches carry
   `framework_dispatch` annotations outside the application handler list.
+
+### Follow CPI requests
 
 To see a handler's direct and wrapped CPI requests, follow the call paths in
 the index. A path entry has the instruction PC of a call and its target function
 PC. The final `pc` on the invocation is the syscall site.
 
 ```sh
-jq --arg handler send_tokens '.functions[].instruction_handlers[]
+jq --arg handler send_tokens '.instruction_handlers[]
   | select(.target_name == $handler) | .effects
   | {syscalls: .reachable.by_syscall, invocations, wrapped_requests}' out/functions.json
 
@@ -151,6 +288,9 @@ jq '.functions[].blocks[].statements[]
 sites. A known payload at a direct site appears under `operation.decoded`.
 When several callers use a shared helper, each identifiable request is
 attached to its caller as a `cpi_request` and appears in `wrapped_requests`.
+A dispatch arm that prepares a request for an invoke helper stays inline.
+Its direct effects include the request, and its reachable effects include
+the syscall in the helper.
 A helper can process both token and non-token requests. A single CPI site
 can therefore correspond to several transfer requests. Register and stack
 expressions belong to `context_function_pc`.

@@ -1,10 +1,17 @@
 //! Cross-check the decoded instruction stream before publishing any IR.
 //! An unsupported opcode is valid if it survives explicitly as Unknown.
 
+mod dispatch;
+mod encoding;
+mod transfers;
+
 use super::{
     low_ir::{CallTarget, Expression, LowOperation, LowProgram},
-    semantic::{AnnotationKind, ArithmeticOperator, SemanticOperation, SemanticProgram},
-    summary::{CallSite, FunctionEffects, Invocation, OperationCounts},
+    semantic::{
+        AnnotationKind, ArithmeticOperator, HandlerTarget, SemanticExpression, SemanticFunction,
+        SemanticOperation, SemanticProgram,
+    },
+    summary::{CallSite, FunctionEffects, HandlerEffects, Invocation, OperationCounts},
 };
 use anyhow::{ensure, Context, Result};
 use solana_sbpf::{ebpf, static_analysis::Analysis};
@@ -26,13 +33,20 @@ pub(super) fn validate_coverage(
         "program addresses changed during lifting"
     );
     ensure!(
-        low.functions.len() == semantic.functions.len(),
+        low.functions.len() == semantic.functions.len()
+            && low.functions.len() == analysis.functions.len(),
         "function count changed during lifting"
     );
     for (function, lifted) in low.functions.iter().zip(&semantic.functions) {
         ensure!(
-            function.start_pc == lifted.start_pc
+            function.start_pc == next_pc
+                && function.start_pc == lifted.start_pc
+                && analysis
+                    .functions
+                    .get(&next_pc)
+                    .is_some_and(|(_, name)| name == &function.name)
                 && function.name == lifted.name
+                && function.is_entrypoint == (next_pc == analysis.entrypoint)
                 && function.is_entrypoint == lifted.is_entrypoint
                 && function.blocks.len() == lifted.blocks.len(),
             "function or block mismatch at pc {}",
@@ -45,8 +59,17 @@ pub(super) fn validate_coverage(
         let mut requests = lifted.effects.wrapped_requests.iter();
         let mut handlers = lifted.instruction_handlers.iter();
         for (block, output) in function.blocks.iter().zip(&lifted.blocks) {
+            let node = analysis
+                .cfg_nodes
+                .get(&next_pc)
+                .context("missing disassembly block")?;
+            let local = |pc: &&usize| (function.start_pc..function.end_pc).contains(*pc);
             ensure!(
-                block.start_pc == output.start_pc
+                block.start_pc == next_pc
+                    && block.start_pc == output.start_pc
+                    && node.instructions.len() == block.instructions.len()
+                    && node.sources.iter().filter(local).eq(&block.predecessors)
+                    && node.destinations.iter().filter(local).eq(&block.successors)
                     && block.instructions.len() == output.statements.len()
                     && block.successors == output.successors
                     && block.predecessors == output.predecessors,
@@ -82,6 +105,15 @@ pub(super) fn validate_coverage(
                     "semantic operation mismatch at pc {pc} ({})",
                     instruction.assembly
                 );
+                ensure!(
+                    encoding::matches_encoding(
+                        analysis,
+                        source,
+                        &instruction.raw_operation,
+                        &low.sbpf_version
+                    ),
+                    "raw operation disagrees with encoded instruction at pc {pc}"
+                );
                 next_pc += (length as usize) / ebpf::INSN_SIZE;
                 // Count independently from the assembly mnemonics, so that a
                 // decode bug in both IR layers cannot silently zero the index.
@@ -101,18 +133,33 @@ pub(super) fn validate_coverage(
                     ensure!(
                         mnemonic == operator.mnemonic(*width, &low.sbpf_version)
                             && destination.0 == source.dst
-                            && arithmetic_operands_match(source, operands, &low.sbpf_version),
+                            && encoding::arithmetic_operands_match(
+                                source,
+                                operands,
+                                &low.sbpf_version
+                            ),
                         "arithmetic opcode or operand mismatch at pc {pc}"
                     );
                 }
                 if let SemanticOperation::Invoke {
                     name,
                     signed,
+                    signer_seed_count,
+                    signer_seeds,
                     decoded,
                     ..
                 } = &statement.operation
                 {
                     let site = invokes.next().context("unindexed CPI")?;
+                    let count = match signer_seed_count {
+                        SemanticExpression::Constant { value, .. } => Some(*value != 0),
+                        _ => None,
+                    };
+                    ensure!(
+                        *signed == count && signer_seeds.is_some() == (count != Some(false)),
+                        "incorrect signer seed count at pc {pc}"
+                    );
+                    transfers::validate(site, decoded.as_deref())?;
                     ensure!(
                         site.pc == pc
                             && site.context_function_pc == function.start_pc
@@ -149,6 +196,7 @@ pub(super) fn validate_coverage(
                         "annotation evidence mismatch at pc {pc}"
                     );
                     if let AnnotationKind::CpiRequest { request } = &annotation.operation {
+                        transfers::validate(request, None)?;
                         ensure!(
                             requests.next() == Some(request.as_ref())
                                 && request.context_function_pc == function.start_pc
@@ -158,6 +206,9 @@ pub(super) fn validate_coverage(
                         );
                     }
                     if let AnnotationKind::InstructionDispatch {
+                        match_block,
+                        target_kind,
+                        basis,
                         discriminator,
                         discriminator_length,
                         target_pc,
@@ -166,7 +217,16 @@ pub(super) fn validate_coverage(
                     {
                         let handler = handlers.next().context("unindexed instruction handler")?;
                         ensure!(
-                            handler.discriminator == *discriminator
+                            handler.dispatcher_pc == function.start_pc
+                                && handler.branch_pc == pc
+                                && handler.basis == *basis
+                                && handler.match_block == *match_block
+                                && handler.target_kind == *target_kind
+                                && block.successors.contains(match_block)
+                                && matches!(instruction.operation, LowOperation::Branch { .. })
+                                && !discriminator.is_empty()
+                                && discriminator.len() == usize::from(*discriminator_length)
+                                && handler.discriminator == *discriminator
                                 && handler.discriminator_length == *discriminator_length
                                 && handler.target_pc == *target_pc
                                 && handler.target_name == *target_name
@@ -174,6 +234,12 @@ pub(super) fn validate_coverage(
                                 && handler.confidence == annotation.confidence,
                             "handler index mismatch at pc {pc}"
                         );
+                        dispatch::validate_target(
+                            function,
+                            instruction,
+                            &statement.operation,
+                            handler,
+                        )?;
                     }
                 }
                 count.instructions += 1;
@@ -239,7 +305,8 @@ pub(super) fn validate_coverage(
             }
         }
         ensure!(
-            count.instructions == lifted.total_low_operations
+            next_pc == function.end_pc
+                && count.instructions == lifted.total_low_operations
                 && count.unknown == lifted.unknown_operations
                 && count == effects.counts,
             "incorrect operation counts at pc {}",
@@ -258,6 +325,7 @@ pub(super) fn validate_coverage(
         "IR does not cover all {} decoded instructions",
         analysis.instructions.len()
     );
+    dispatch::validate_links(low, semantic)?;
     validate_handlers(semantic)
 }
 
@@ -275,56 +343,163 @@ fn validate_handlers(program: &SemanticProgram) -> Result<()> {
             validate_path(&functions, pc, request, true)?;
         }
     }
-    for handler in program
-        .functions
+    ensure!(
+        program.instruction_handlers.iter().eq(program
+            .functions
+            .iter()
+            .flat_map(|f| &f.instruction_handlers)),
+        "program-wide handler index disagrees with dispatch annotations"
+    );
+    let mut references = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for handler in &program.instruction_handlers {
+        references
+            .entry(handler.implementation_pc())
+            .or_default()
+            .insert(handler.branch_pc);
+    }
+    for function in &program.functions {
+        ensure!(
+            references
+                .remove(&function.start_pc)
+                .unwrap_or_default()
+                .iter()
+                .eq(&function.handler_branch_pcs),
+            "incorrect handler references at pc {}",
+            function.start_pc
+        );
+        for handler in &function.instruction_handlers {
+            let root = handler.implementation_pc();
+            let effects = handler
+                .effects
+                .as_ref()
+                .context("handler has no effect summary")?;
+            match handler.target_kind {
+                HandlerTarget::Function => {
+                    ensure!(
+                        effects.inline_block_pcs.is_empty(),
+                        "function handler has an inline scope at pc {root}"
+                    );
+                    validate_effects(&functions, root, effects)?;
+                }
+                HandlerTarget::InlineBlock => {
+                    ensure!(
+                        handler.target_pc == handler.match_block,
+                        "inconsistent inline handler target"
+                    );
+                    let direct = validate_inline(function, handler.match_block, effects)?;
+                    let mut scoped = functions.clone();
+                    scoped.insert(root, &direct);
+                    validate_effects(&scoped, root, effects)?;
+                }
+            }
+        }
+    }
+    ensure!(
+        references.is_empty(),
+        "handler refers to a missing implementation"
+    );
+    ensure!(
+        program.instruction_handlers.is_empty() == program.entrypoint_effects.is_some(),
+        "entrypoint fallback disagrees with handler index"
+    );
+    if let Some(effects) = &program.entrypoint_effects {
+        ensure!(
+            effects.inline_block_pcs.is_empty(),
+            "entrypoint has an inline scope"
+        );
+        validate_effects(&functions, program.entrypoint_pc, effects)?;
+    }
+    Ok(())
+}
+
+// Revisit the CFG from the equality edge. Check that the reported block
+// list is exact before using those instructions as the root of a call path.
+fn validate_inline(
+    function: &SemanticFunction,
+    start: usize,
+    effects: &HandlerEffects,
+) -> Result<FunctionEffects> {
+    let blocks = function
+        .blocks
         .iter()
-        .flat_map(|f| &f.instruction_handlers)
-    {
-        let root = handler.target_pc;
-        let effects = handler
-            .effects
-            .as_ref()
-            .context("handler has no effect summary")?;
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![root];
-        let mut counts = OperationCounts::default();
-        let mut requests = 0;
-        while let Some(pc) = stack.pop() {
-            if !seen.insert(pc) {
+        .map(|b| (b.start_pc, b))
+        .collect::<BTreeMap<_, _>>();
+    let mut seen = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    while let Some(pc) = pending.pop() {
+        let block = blocks.get(&pc).context("missing inline block")?;
+        for next in &block.successors {
+            let target = blocks.get(next).context("missing inline successor")?;
+            if target.statements.last().is_some_and(|s| {
+                s.annotations.iter().any(|a| {
+                    matches!(
+                        a.operation,
+                        AnnotationKind::InstructionDispatch { .. }
+                            | AnnotationKind::FrameworkDispatch { .. }
+                    )
+                })
+            }) {
                 continue;
             }
-            let function = functions
-                .get(&pc)
-                .with_context(|| format!("missing call target at pc {pc}"))?;
-            stack.extend(function.direct_calls.iter().map(|c| c.target_pc));
-            counts.add(&function.counts);
-            requests += function.wrapped_requests.len();
-        }
-        ensure!(
-            effects.direct == functions[&root].counts
-                && effects.reachable == counts
-                && effects.reachable_function_count == seen.len()
-                && effects
-                    .reachable_function_pcs
-                    .iter()
-                    .copied()
-                    .eq(seen.into_iter())
-                && effects.invocations.len() == counts.cpi_calls
-                && effects.wrapped_requests.len() == requests,
-            "incorrect effect summary for handler at pc {root}"
-        );
-        for (sites, wrapped) in [
-            (&effects.invocations, false),
-            (&effects.wrapped_requests, true),
-        ] {
-            let mut origins = BTreeSet::new();
-            for site in sites {
-                let origin = validate_path(&functions, root, site, wrapped)?;
-                ensure!(
-                    origins.insert(origin),
-                    "duplicate CPI at pc {origin} for handler at pc {root}"
-                );
+            if seen.insert(*next) {
+                pending.push(*next);
             }
+        }
+    }
+    ensure!(
+        seen.iter().eq(&effects.inline_block_pcs),
+        "incorrect inline scope at pc {start}"
+    );
+    Ok(FunctionEffects::from_blocks(
+        function.start_pc,
+        seen.iter().map(|pc| blocks[pc]),
+    ))
+}
+
+fn validate_effects(
+    functions: &BTreeMap<usize, &FunctionEffects>,
+    root: usize,
+    effects: &HandlerEffects,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut counts = OperationCounts::default();
+    let mut requests = 0;
+    while let Some(pc) = stack.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let function = functions
+            .get(&pc)
+            .with_context(|| format!("missing call target at pc {pc}"))?;
+        stack.extend(function.direct_calls.iter().map(|c| c.target_pc));
+        counts.add(&function.counts);
+        requests += function.wrapped_requests.len();
+    }
+    ensure!(
+        effects.direct == functions[&root].counts
+            && effects.reachable == counts
+            && effects.reachable_function_count == seen.len()
+            && effects
+                .reachable_function_pcs
+                .iter()
+                .copied()
+                .eq(seen.into_iter())
+            && effects.invocations.len() == counts.cpi_calls
+            && effects.wrapped_requests.len() == requests,
+        "incorrect effect summary for handler at pc {root}"
+    );
+    for (sites, wrapped) in [
+        (&effects.invocations, false),
+        (&effects.wrapped_requests, true),
+    ] {
+        let mut origins = BTreeSet::new();
+        for site in sites {
+            let origin = validate_path(functions, root, site, wrapped)?;
+            ensure!(
+                origins.insert(origin),
+                "duplicate CPI at pc {origin} for handler at pc {root}"
+            );
         }
     }
     Ok(())
@@ -388,37 +563,6 @@ fn validate_path(
     origin.with_context(|| format!("missing CPI origin for pc {}", site.pc))
 }
 
-// Check the encoded operand fields independently of the two IR layers.
-// SIMD-0174 reverses immediate subtraction, and some V2 immediates are unsigned.
-fn arithmetic_operands_match(source: &ebpf::Insn, operands: &[Expression], version: &str) -> bool {
-    let dst = Expression::register(source.dst);
-    let (target, input) = match operands {
-        [value] => return *value == dst,
-        [left, right]
-            if version == "V2" && matches!(source.opc, ebpf::SUB32_IMM | ebpf::SUB64_IMM) =>
-        {
-            (right, left)
-        }
-        [left, right] => (left, right),
-        _ => return false,
-    };
-    if target != &dst {
-        return false;
-    }
-    if source.opc & ebpf::BPF_X != 0 {
-        return *input == Expression::register(source.src);
-    }
-    let expected = match source.opc {
-        ebpf::HOR64_IMM | ebpf::UHMUL64_IMM | ebpf::UDIV64_IMM | ebpf::UREM64_IMM
-            if version == "V2" =>
-        {
-            source.imm as u32 as u64
-        }
-        _ => source.imm as u64,
-    };
-    matches!(input, Expression::Constant { value, .. } if *value == expected)
-}
-
 fn preserves_operation(
     source: &ebpf::Insn,
     raw: &LowOperation,
@@ -461,10 +605,12 @@ fn preserves_operation(
         (
             L::Assign { destination, value },
             S::Assign {
-                destination: dst, ..
+                destination: dst,
+                value: result,
             },
         ) => {
             destination == dst
+                && preserves_literal(value, result, 64)
                 && !matches!(value, Expression::Binary { .. } | Expression::Unary { .. })
         }
         (
@@ -477,7 +623,14 @@ fn preserves_operation(
                 ..
             },
         ) => destination == dst && width == size,
-        (L::Store { width, .. }, S::Store { width: size, .. }) => width == size,
+        (
+            L::Store { width, value, .. },
+            S::Store {
+                width: size,
+                value: result,
+                ..
+            },
+        ) => width == size && preserves_literal(value, result, width.bytes() * 8),
         (
             L::Branch {
                 condition,
@@ -492,6 +645,7 @@ fn preserves_operation(
         ) => {
             condition.width == cond.width
                 && condition.operator == cond.operator
+                && preserves_literal(&condition.right, &cond.right, 64)
                 && taken == yes
                 && fallthrough == no
                 && *fallthrough == source.ptr + 1
@@ -516,62 +670,10 @@ fn preserves_operation(
         }
         (
             L::Syscall {
-                name,
-                arguments,
-                result,
-                ..
+                name, arguments, ..
             },
             op,
-        ) if crate::reverse::syscalls::is_terminal(name) => {
-            result.is_none()
-                && matches!(op, S::Terminate { name: actual, arguments: args }
-                if actual == name && args.len() == arguments.len())
-        }
-        (
-            L::Syscall {
-                name,
-                arguments,
-                result: Some(_),
-                ..
-            },
-            op,
-        ) => match op {
-            S::SetReturnData { .. } => name == "sol_set_return_data" && arguments.len() == 2,
-            S::GetReturnData { .. } => name == "sol_get_return_data" && arguments.len() == 3,
-            S::Invoke { name: actual, .. } => name == actual && arguments.len() == 5,
-            S::Log {
-                name: actual,
-                arguments: args,
-                ..
-            }
-            | S::MemoryOperation {
-                name: actual,
-                arguments: args,
-            }
-            | S::Syscall {
-                name: actual,
-                arguments: args,
-            } => name == actual && args.len() == arguments.len(),
-            S::Hash {
-                algorithm,
-                arguments: args,
-            } => {
-                name.strip_prefix("sol_") == Some(algorithm.as_str())
-                    && args.len() == arguments.len()
-            }
-            S::DeriveProgramAddress {
-                find_bump,
-                bump_destination,
-                ..
-            } => {
-                *find_bump == (name == "sol_try_find_program_address")
-                    && *find_bump == bump_destination.is_some()
-            }
-            S::ReadSysvar {
-                arguments: args, ..
-            } => name.starts_with("sol_get_") && args.len() == arguments.len(),
-            _ => false,
-        },
+        ) => preserves_syscall(name, arguments.len(), op),
         (L::Return { .. }, S::Return { .. }) => true,
         (
             L::Unknown {
@@ -594,5 +696,62 @@ fn preserves_operation(
                 && (opcode, destination, src, offset, immediate) == (actual, dst, reg, off, imm)
         }
         _ => false,
+    }
+}
+
+// A sub-word store discards the upper bits. Other immediates retain their
+// decoded representation, including sign-extended branch constants.
+fn preserves_literal(input: &Expression, lifted: &SemanticExpression, bits: u8) -> bool {
+    let Expression::Constant {
+        value,
+        signed_value,
+        ..
+    } = input
+    else {
+        return true;
+    };
+    *lifted
+        == SemanticExpression::Constant {
+            value: super::low_ir::cast_integer(*value, bits, false),
+            signed_value: if bits == 64 { *signed_value } else { None },
+        }
+}
+
+// A generic syscall carrying a known name must not replace a typed operation.
+// For the unified sysvar ABI the output buffer moved from r1 to r2.
+fn preserves_syscall(name: &str, arity: usize, op: &SemanticOperation) -> bool {
+    use SemanticOperation as S;
+    match name {
+        "abort" | "sol_panic_" => matches!(op, S::Terminate { name: actual, arguments }
+            if actual == name && arguments.len() == arity),
+        "sol_set_return_data" => matches!(op, S::SetReturnData { .. }),
+        "sol_get_return_data" => matches!(op, S::GetReturnData { .. }),
+        "sol_invoke_signed_c" | "sol_invoke_signed_rust" => {
+            matches!(op, S::Invoke { name: actual, .. } if actual == name)
+        }
+        "sol_create_program_address" | "sol_try_find_program_address" => {
+            matches!(op, S::DeriveProgramAddress { find_bump, bump_destination, .. }
+                if *find_bump == (arity == 5) && bump_destination.is_some() == *find_bump)
+        }
+        "sol_sha256" | "sol_sha512" | "sol_keccak256" | "sol_blake3" | "sol_poseidon" => {
+            matches!(op, S::Hash { algorithm, arguments }
+                if name.strip_prefix("sol_") == Some(algorithm.as_str()) && arguments.len() == arity)
+        }
+        s if s.starts_with("sol_log_") => matches!(op, S::Log { name: actual, arguments, .. }
+            if actual == name && arguments.len() == arity),
+        s if s.starts_with("sol_mem") => {
+            matches!(op, S::MemoryOperation { name: actual, arguments }
+            if actual == name && arguments.len() == arity)
+        }
+        s if s.ends_with("_sysvar") || s == "sol_get_last_restart_slot" => {
+            let expected = name
+                .trim_start_matches("sol_get_")
+                .trim_end_matches("_sysvar");
+            let output = usize::from(name == "sol_get_sysvar");
+            matches!(op, S::ReadSysvar { name: actual, destination, arguments }
+                if actual == expected && arguments.len() == arity && arguments.get(output) == Some(destination))
+        }
+        _ => matches!(op, S::Syscall { name: actual, arguments }
+            if actual == name && arguments.len() == arity),
     }
 }

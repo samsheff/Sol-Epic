@@ -104,12 +104,19 @@ cargo run --release -- decompile \
   --bytecodes-file test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so \
   --out-dir ./out
 jq '.counts | {instructions, arithmetic, add64: (.by_mnemonic.add64 // 0), cpi_calls, token_transfers}' out/functions.json
+jq '.instruction_handlers[] | {target_name, discriminator, target_kind, target_pc, basis,
+    arithmetic: .effects.reachable.arithmetic, cpis: .effects.reachable.cpi_calls}' out/functions.json
 ```
 
 The checked-in addition example has 2,044 instructions, including 360 ALU operations and 192 `add64` instructions.
-Start with `functions.json` for call edges, handler counts and possible transfers. For a recognized handler,
-`effects.direct` covers the target and `effects.reachable` includes each resolved helper once.
-A shared CPI site can serve several transfer requests. These are static observations and execution can take a different path.
+It checks one input directly, so the handler query prints nothing. Use
+`jq '.entrypoint_effects.reachable' out/functions.json` when no discriminator is identified.
+
+On a program with dispatch, start with the top-level `instruction_handlers` in `functions.json`.
+Each entry identifies an implementation function or an inline block. `effects.direct` counts
+that function or arm. `effects.reachable` includes each resolved helper once. A shared CPI
+site can serve several transfer requests. These are static observations and execution can
+take a different path.
 
 `decompiled.txt` shows every function. In schema v2 each decoded instruction has a statement in
 `semantic_ir.json` with the slot PC, assembly and VM address range. Higher-level inferences are annotations.
@@ -117,6 +124,9 @@ A shared CPI site can serve several transfer requests. These are static observat
 
 See the [decompile guide](docs/src/cli/decompile.md) for queries and the [Anchor corpus](test_cases/decompiler_anchor_corpus/README.md)
 for checked and unchecked token transfers through a shared invocation helper.
+With Solana's `llvm-objdump` on your path, run
+`python3 scripts/check_decompile.py program.so ./out` to
+[verify the JSON](scripts/check_decompile.py) against independent disassembly.
 
 ### Reverse engineer a compiled `.so`
 

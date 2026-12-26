@@ -1,3 +1,5 @@
+mod dispatch;
+
 use super::*;
 use solana_sbpf::{elf::Executable, verifier::RequisiteVerifier};
 use test_utils::{create_vm, TestContextObject};
@@ -11,6 +13,7 @@ fn decompiles_native_fixture_end_to_end() {
 
     let stats = decompile_program(&fixture, out_dir, true).unwrap();
     assert_eq!(stats.unknown_operations, 0);
+    assert_eq!(stats.instruction_handlers, 0);
     assert!(stats.functions > 1);
     for output in [
         OutputFile::Decompiled,
@@ -21,6 +24,7 @@ fn decompiles_native_fixture_end_to_end() {
         assert!(out_dir.join(output.default_filename()).is_file());
     }
     let pseudocode = fs::read_to_string(out_dir.join("decompiled.txt")).unwrap();
+    assert!(pseudocode.contains("No instruction discriminator identified"));
     assert!(pseudocode.contains("parse_program_input(program_input)"));
     assert!(pseudocode.contains("instruction_data.length"));
     assert!(pseudocode.contains("1337"));
@@ -349,6 +353,9 @@ fn named_dispatch_keeps_unnamed_siblings_and_separates_framework_branches() {
     let ir = build_semantic_ir(&low, b"Instruction: Initialize\0", 0x1000);
     let handlers = &ir.functions[0].instruction_handlers;
     assert_eq!(handlers.len(), 2);
+    assert_eq!(handlers, &ir.instruction_handlers);
+    assert_eq!(handlers[0].basis, semantic::DispatchBasis::AnchorHash);
+    assert_eq!(handlers[1].basis, semantic::DispatchBasis::AnchorSibling);
     assert_eq!(handlers[0].target_name, "initialize");
     assert_eq!(handlers[1].target_name, "function_hidden");
     let framework: Vec<_> = statements(&ir).flat_map(|s| s.annotations.iter().filter_map(|a| {
@@ -854,6 +861,66 @@ fn preserves_syscall_signatures_and_unresolved_hashes() {
 }
 
 #[test]
+fn coverage_preserves_syscall_kinds_and_call_abi_registers() {
+    let source = "syscall sol_memcmp_\nsyscall sol_get_sysvar\ncallx r8\nexit";
+    let binary = executable(source, SBPFVersion::V0);
+    let analysis = analyze_executable(&binary).unwrap();
+    let (low, ir) = lift(source, SBPFVersion::V0);
+    for case in 0..5 {
+        let mut low = low.clone();
+        let mut ir = ir.clone();
+        let raw = &mut low.functions[0].blocks[0].instructions;
+        let stmts = &mut ir.functions[0].blocks[0].statements;
+        match case {
+            0 => {
+                let SemanticOperation::MemoryOperation { name, arguments } =
+                    stmts[0].operation.clone()
+                else {
+                    panic!()
+                };
+                stmts[0].operation = SemanticOperation::Syscall { name, arguments };
+            }
+            1 => {
+                let SemanticOperation::ReadSysvar {
+                    destination,
+                    arguments,
+                    ..
+                } = &mut stmts[1].operation
+                else {
+                    panic!()
+                };
+                *destination = arguments[0].clone();
+            }
+            2 => {
+                let LowOperation::Syscall { arguments, .. } = &mut raw[1].raw_operation else {
+                    panic!()
+                };
+                arguments.swap(0, 1);
+            }
+            _ => {
+                let LowOperation::Call {
+                    result,
+                    target_value,
+                    ..
+                } = &mut raw[2].raw_operation
+                else {
+                    panic!()
+                };
+                if case == 3 {
+                    *result = Register(1);
+                } else {
+                    *target_value = Some(Box::new(Expression::register(7)));
+                }
+            }
+        }
+        assert!(
+            validation::validate_coverage(&analysis, &low, &ir).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
 fn validation_rejects_missing_misclassified_and_misattributed_instructions() {
     let source = "lddw r0, 0x123456789abcdef0\nadd64 r0, 1\nexit";
     let program = executable(source, SBPFVersion::V0);
@@ -929,6 +996,107 @@ fn validation_detects_matching_errors_in_both_ir_layers() {
             validation::validate_coverage(&analysis, &low, &ir).is_err(),
             "{index}"
         );
+    }
+}
+
+#[test]
+fn coverage_checks_memory_operands_moves_and_truncated_immediates() {
+    let source = "
+        mov64 r2, -4
+        mov32 r3, r2
+        stxw [r10-8], r3
+        ldxb r4, [r10-7]
+        stb [r10-1], -1
+        jeq r4, 7, done
+        mov64 r0, r4
+        done:
+        exit";
+    for version in [SBPFVersion::V0, SBPFVersion::V2] {
+        let binary = executable(source, version);
+        let mut analysis = analyze_executable(&binary).unwrap();
+        let (low, ir) = lift(source, version);
+        // Simulate identical errors in the decoded and lifted views by
+        // keeping them intact and changing the reference operand instead.
+        for (pc, field) in [
+            (0, "imm"),
+            (0, "dst"),
+            (1, "src"),
+            (2, "src"),
+            (2, "dst"),
+            (2, "off"),
+            (3, "src"),
+            (3, "dst"),
+            (3, "off"),
+            (4, "imm"),
+        ] {
+            let insn = &mut analysis.instructions[pc];
+            let original = insn.clone();
+            match field {
+                "imm" => insn.imm ^= 1,
+                "src" => insn.src ^= 1,
+                "dst" => insn.dst ^= 1,
+                "off" => insn.off ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                validation::validate_coverage(&analysis, &low, &ir).is_err(),
+                "{version:?} pc {pc} {field}"
+            );
+            analysis.instructions[pc] = original;
+        }
+        for pc in [2, 3] {
+            let mut changed = low.clone();
+            let insn = &mut changed.functions[0].blocks[0].instructions[pc];
+            for op in [&mut insn.raw_operation, &mut insn.operation] {
+                match op {
+                    LowOperation::Load { width, .. } | LowOperation::Store { width, .. } => {
+                        *width = low_ir::MemoryWidth::U16;
+                    }
+                    _ => panic!(),
+                }
+            }
+            let lifted = build_semantic_ir(&changed, &[], 0);
+            assert!(validation::validate_coverage(&analysis, &changed, &lifted).is_err());
+        }
+        for pc in [0, 4, 5] {
+            let mut changed = ir.clone();
+            let value = match &mut changed.functions[0].blocks[0].statements[pc].operation {
+                SemanticOperation::Assign { value, .. }
+                | SemanticOperation::Store { value, .. } => value,
+                SemanticOperation::Branch { condition, .. } => &mut condition.right,
+                _ => panic!(),
+            };
+            let SemanticExpression::Constant { value, .. } = value else {
+                panic!()
+            };
+            *value ^= 1;
+            assert!(validation::validate_coverage(&analysis, &low, &changed).is_err());
+        }
+    }
+}
+
+#[test]
+fn coverage_checks_predicates_and_calls_against_the_encoded_fields() {
+    use super::low_ir::ComparisonOperator;
+    for version in [SBPFVersion::V0, SBPFVersion::V2, SBPFVersion::V3] {
+        let source = "jne r1, 12, bad\ncall function_pay\nbad:\nexit\nfunction_pay:\nexit";
+        let binary = executable(source, version);
+        let mut analysis = analyze_executable(&binary).unwrap();
+        let (low, ir) = lift(source, version);
+        let mut changed = low.clone();
+        let branch = &mut changed.functions[0].blocks[0].instructions[0];
+        for op in [&mut branch.raw_operation, &mut branch.operation] {
+            let LowOperation::Branch { condition, .. } = op else {
+                panic!()
+            };
+            condition.operator = ComparisonOperator::Equal;
+        }
+        let lifted = build_semantic_ir(&changed, &[], 0);
+        assert!(validation::validate_coverage(&analysis, &changed, &lifted).is_err());
+        // The display text, full call graph and both IR layers can agree
+        // while a call uses the wrong relocation key or displacement.
+        analysis.instructions[1].imm ^= 1;
+        assert!(validation::validate_coverage(&analysis, &low, &ir).is_err());
     }
 }
 
@@ -1144,5 +1312,77 @@ fn transfer_account_roles_follow_the_instruction_abi() {
                 })
             ));
         }
+    }
+}
+
+#[test]
+fn validation_rejects_inconsistent_transfer_metadata_even_with_matching_indexes() {
+    let source = invoke_source(
+        "c",
+        TOKEN,
+        "stb [r10-112], 12\nstdw [r10-111], 40\nstb [r10-103], 6",
+        10,
+        "mov64 r5, 0",
+    );
+    let program = executable(&source, SBPFVersion::V0);
+    let analysis = analyze_executable(&program).unwrap();
+    let (low, ir) = lift(&source, SBPFVersion::V0);
+    for corruption in 0..8 {
+        let mut changed = ir.clone();
+        let function = &mut changed.functions[0];
+        let (ix, count) = function
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.statements)
+            .find_map(|s| {
+                if let SemanticOperation::Invoke {
+                    decoded: Some(ix),
+                    signer_seed_count,
+                    ..
+                } = &mut s.operation
+                {
+                    Some((ix, signer_seed_count))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let Some(CpiAction::TokenTransfer {
+            accounts,
+            variant,
+            decimals,
+            ..
+        }) = &mut ix.action
+        else {
+            panic!()
+        };
+        let literal = |value| SemanticExpression::Constant {
+            value,
+            signed_value: None,
+        };
+        match corruption {
+            0 => ix.data_tag = Some(3),
+            1 => ix.data_length = Some(literal(9)),
+            2 => ix.program_id = Some(cpi::SYSTEM.into()),
+            3 => *variant = TokenTransferKind::TransferCheckedWithFee,
+            4 => *decimals = Some(literal(256)),
+            5 => ix.account_count = Some(literal(3)),
+            6 => accounts.push(cpi::TransferAccount {
+                index: 0,
+                role: cpi::TransferRole::Mint,
+                pubkey: None,
+                pubkey_pointer: None,
+                is_signer: None,
+                is_writable: Some(false),
+            }),
+            _ => *count = literal(1),
+        }
+        function.effects =
+            summary::FunctionEffects::from_blocks(function.start_pc, &function.blocks);
+        (changed.counts, changed.entrypoint_effects) = summary::summarize(&mut changed.functions);
+        assert!(
+            validation::validate_coverage(&analysis, &low, &changed).is_err(),
+            "case {corruption}"
+        );
     }
 }

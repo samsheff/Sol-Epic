@@ -13,8 +13,9 @@ cargo build-sbf \
 cargo run --release -- decompile \
   --bytecodes-file "$corpus/target/deploy/decompiler_anchor_corpus.so" \
   --out-dir "$corpus/target/ir"
-jq '.functions[].instruction_handlers[] |
-  {name: .target_name, direct_add64: (.effects.direct.by_mnemonic.add64 // 0),
+jq '.instruction_handlers[] |
+  {name: .target_name, basis, dispatcher_pc, branch_pc, target_kind, target_pc,
+   direct_add64: (.effects.direct.by_mnemonic.add64 // 0),
    reachable_add64: (.effects.reachable.by_mnemonic.add64 // 0),
    invokes: .effects.reachable.cpi_calls,
    actions: [.effects.wrapped_requests[].action | {kind, variant}]}' \
@@ -25,7 +26,7 @@ The [integration test](../../tests/decompile.rs) builds in a temporary output
 directory and checks the CLI against the assembly. Run it with
 
 ```sh
-cargo test --test decompile -- --include-ignored
+cargo test --test decompile anchor_handlers -- --ignored
 ```
 
 ## Expected observations
@@ -45,6 +46,10 @@ requests and one System transfer request reach it from distinct builders.
 The source uses signer seeds for `transfer_from_pda`. Where the compiled code
 merges incompatible seed-count definitions, the decompiler leaves `signed`
 unknown. Anchor's IDL and event-CPI branches are separate framework annotations.
+The nine application handlers have `basis: "anchor_hash"` in the reference build.
+An implementation can have an empty local `instruction_handlers` array because
+the dispatcher is a different function. Its `handler_branch_pcs` link back to
+the comparisons in the program-wide index.
 
 Compiler and dependency versions can change the instruction counts, addresses,
 inlining, layouts and recognizer coverage. Use the [decompile guide](../../docs/src/cli/decompile.md)

@@ -1,0 +1,18 @@
+[package]
+name = "decompiler-borsh-dispatch"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+solana-program = "2.3.0"
+borsh = { version = "1", features = ["derive"] }
+
+[features]
+default = []
+separate = []
+unit = []
+no-logs = []

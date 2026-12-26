@@ -5,6 +5,7 @@ pub mod recognizers;
 pub mod render;
 pub mod semantic;
 pub mod summary;
+mod trace;
 mod validation;
 
 use self::{
@@ -99,11 +100,7 @@ fn write_json(path: impl AsRef<Path>, value: &impl Serialize) -> Result<()> {
 fn stats(program: &SemanticProgram) -> DecompilationStats {
     DecompilationStats {
         functions: program.functions.len(),
-        instruction_handlers: program
-            .functions
-            .iter()
-            .map(|function| function.instruction_handlers.len())
-            .sum(),
+        instruction_handlers: program.instruction_handlers.len(),
         total_low_operations: program.total_low_operations,
         unknown_operations: program.unknown_operations,
         arithmetic: program.counts.arithmetic,

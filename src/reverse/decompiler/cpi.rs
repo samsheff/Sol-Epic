@@ -8,6 +8,7 @@ use super::{
     low_ir::{AddressRange, Expression, LowFunction, LowInstruction, LowOperation},
     recognizers::RecognizerContext,
     semantic::{semantic_expression, SemanticExpression},
+    trace::preceding,
 };
 use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
@@ -16,9 +17,9 @@ use std::{
     rc::Rc,
 };
 
-const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const SYSTEM: &str = "11111111111111111111111111111111";
+pub(super) const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+pub(super) const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+pub(super) const SYSTEM: &str = "11111111111111111111111111111111";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CpiInstruction {
@@ -77,7 +78,7 @@ pub struct TransferAccount {
 }
 
 impl TokenTransferKind {
-    fn roles(self) -> &'static [TransferRole] {
+    pub(super) fn roles(self) -> &'static [TransferRole] {
         use TransferRole::*;
         match self {
             Self::Transfer => &[Source, Destination, Authority],
@@ -279,41 +280,6 @@ fn symbolic(value: &Expression, len: usize) -> Vec<Byte> {
     (0..len)
         .map(|index| Byte::Part(value.clone(), index))
         .collect()
-}
-
-/// Walk only a unique predecessor chain. A join, loop or unknown write
-/// cannot supply a trustworthy instruction from one arbitrarily chosen path.
-pub(super) fn preceding(function: &LowFunction, pc: usize) -> Vec<&LowInstruction> {
-    let mut trace = Vec::new();
-    let mut seen = BTreeSet::new();
-    let index = function.blocks.partition_point(|b| b.start_pc <= pc);
-    let Some(mut block) = function.blocks[..index].last() else {
-        return trace;
-    };
-    let mut end = block
-        .instructions
-        .partition_point(|insn| insn.address.pc < pc);
-    while seen.insert(block.start_pc) {
-        trace.extend(
-            block.instructions[..end]
-                .iter()
-                .rev()
-                .take(512 - trace.len()),
-        );
-        if trace.len() == 512 || block.start_pc == function.start_pc {
-            break;
-        }
-        let [pred] = block.predecessors.as_slice() else {
-            break;
-        };
-        let Ok(index) = function.blocks.binary_search_by_key(pred, |b| b.start_pc) else {
-            break;
-        };
-        block = &function.blocks[index];
-        end = block.instructions.len();
-    }
-    trace.reverse();
-    trace
 }
 
 pub(super) fn decode_instruction(
