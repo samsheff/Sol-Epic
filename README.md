@@ -9,6 +9,7 @@ It supports disassembly, semantic decompilation, control flow analysis, and cust
 - Build an audit-friendly snapshot of each program in an Anchor project. **(NEW)**
 - Perform static AST-based security analysis with Starlark rules
 - Reverse-engineer `.so` bytecode: disassembly (& rust equivalences), control flow graphs, and immediate value decoding
+- Read C-like pseudocode, browse a dispatcher by handler and search or graph its call paths
 - Trace arithmetic, direct calls, CPIs, and transfer requests from a handler to the underlying sBPF instructions
 - Modular CFG editing (`dotting`)
 - On-chain binary or raw AccountInfo retrieval (`fetcher`)
@@ -97,36 +98,60 @@ cargo run -- sast --target-dir ./my_project --rules-dir ./rules/
 
 ![sastout](docs/src/images/sast_result_abr_cpi_example.png)
 
-### Decompile a compiled program
+### Read a compiled program
 
 ```sh
-cargo run --release -- decompile \
+cargo build --release
+app=./target/release/sol-azy
+"$app" decompile \
   --bytecodes-file test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so \
   --out-dir ./out
-jq '.counts | {instructions, arithmetic, add64: (.by_mnemonic.add64 // 0), cpi_calls, token_transfers}' out/functions.json
-jq '.instruction_handlers[] | {target_name, discriminator, target_kind, target_pc, basis,
-    arithmetic: .effects.reachable.arithmetic, cpis: .effects.reachable.cpi_calls}' out/functions.json
+"$app" explore out
+"$app" explore out --search 'You win!'
+"$app" explore out --code
 ```
 
-The checked-in addition example has 2,044 instructions, including 360 ALU operations and 192 `add64` instructions.
-It checks one input directly, so the handler query prints nothing. Use
-`jq '.entrypoint_effects.reachable' out/functions.json` when no discriminator is identified.
+The checked-in addition checker has 2,044 instructions. Its entrypoint reads
+two numbers directly. Open `out/pseudocode.c` to see the decision in context.
 
-On a program with dispatch, start with the top-level `instruction_handlers` in `functions.json`.
-Each entry identifies an implementation function or an inline block. `effects.direct` counts
-that function or arm. `effects.reachable` includes each resolved helper once. A shared CPI
-site can serve several transfer requests. These are static observations and execution can
-take a different path.
+```c
+u32 v46 = local_a8.u32;
+u32 v47 = local_a4.u32;
+if ((u32)(v47 + v46) == 1337) {
+    sol_log_("You win!");  // pc 55
+    v63_1 = 987654321;
+} else {
+    sol_log_("You lose!");  // pc 61
+    v63_1 = 123456789;
+}
+local_68.u64 = v63_1;
+```
 
-`decompiled.txt` shows every function. In schema v2 each decoded instruction has a statement in
-`semantic_ir.json` with the slot PC, assembly and VM address range. Higher-level inferences are annotations.
-`low_ir.json` preserves both the decoded and normalized operations.
+[Compare both renderings of this branch](docs/src/cli/decompile.md#compare-the-same-branch).
+The C-like view is inferred pseudocode. It keeps explicit jumps where control
+flow is ambiguous. For the exact instructions, open `decompiled.txt` at a
+reported PC or look up its statement in `semantic_ir.json`.
 
-See the [decompile guide](docs/src/cli/decompile.md) for queries and the [Anchor corpus](test_cases/decompiler_anchor_corpus/README.md)
-for checked and unchecked token transfers through a shared invocation helper.
+For a program with a dispatcher, try the [Anchor corpus](test_cases/decompiler_anchor_corpus/README.md).
+After building and decompiling it, run the following from the repository root.
+
+```sh
+dir=test_cases/decompiler_anchor_corpus/target/ir
+"$app" explore "$dir" --dispatcher --code
+"$app" explore "$dir" --handler send_tokens --depth 1
+"$app" explore "$dir" --handler send_tokens --code
+"$app" explore "$dir" --search transfer_checked
+"$app" explore "$dir" --search transfer_checked --dot > transfer.dot
+dot -Tsvg transfer.dot -o transfer.svg
+```
+
+Only the last command needs Graphviz. [Explore](docs/src/cli/explore.md)
+reads the compact `program.json` index and uses `pseudocode.c` for code and
+search. It works offline without the ELF. `calls.dot` holds the full call graph.
+For instruction totals and CPI evidence, see [the decompile guide](docs/src/cli/decompile.md).
 With Solana's `llvm-objdump` on your path, run
 `python3 scripts/check_decompile.py program.so ./out` to
-[verify the JSON](scripts/check_decompile.py) against independent disassembly.
+[verify the IR](scripts/check_decompile.py) against independent disassembly.
 
 ### Reverse engineer a compiled `.so`
 

@@ -722,7 +722,30 @@ fn render_action(action: Option<&CpiAction>) -> Option<String> {
             .unwrap_or_else(|| "?".into())
     };
     let action = action?;
-    let mut description = match action {
+    let mut description = action_call(action, display);
+    for account in action.accounts() {
+        let key = account
+            .pubkey
+            .clone()
+            .unwrap_or_else(|| display(&account.pubkey_pointer));
+        let flag = |value: Option<bool>| value.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+        write!(
+            description,
+            " {:?}={key} (signer={}, writable={})",
+            account.role,
+            flag(account.is_signer),
+            flag(account.is_writable)
+        )
+        .unwrap();
+    }
+    Some(description)
+}
+
+pub(super) fn action_call(
+    action: &CpiAction,
+    display: impl Fn(&Option<SemanticExpression>) -> String,
+) -> String {
+    match action {
         CpiAction::TokenTransfer {
             variant,
             amount,
@@ -747,23 +770,7 @@ fn render_action(action: Option<&CpiAction>) -> Option<String> {
         CpiAction::SystemTransfer { lamports, .. } => {
             format!("system.transfer(lamports={})", display(lamports))
         }
-    };
-    for account in action.accounts() {
-        let key = account
-            .pubkey
-            .clone()
-            .unwrap_or_else(|| display(&account.pubkey_pointer));
-        let flag = |value: Option<bool>| value.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
-        write!(
-            description,
-            " {:?}={key} (signer={}, writable={})",
-            account.role,
-            flag(account.is_signer),
-            flag(account.is_writable)
-        )
-        .unwrap();
     }
-    Some(description)
 }
 
 fn render_condition(condition: &super::semantic::SemanticCondition) -> String {
@@ -907,7 +914,7 @@ fn render_call_target(target: &CallTarget) -> String {
     }
 }
 
-fn account_field_name(field: AccountField) -> &'static str {
+pub(super) fn account_field_name(field: AccountField) -> &'static str {
     match field {
         AccountField::Key => "key",
         AccountField::Lamports => "lamports",
@@ -932,7 +939,7 @@ fn account_name(account: super::semantic::AccountReference) -> String {
     }
 }
 
-fn constraint_name(constraint: AccountConstraint) -> &'static str {
+pub(super) fn constraint_name(constraint: AccountConstraint) -> &'static str {
     match constraint {
         AccountConstraint::Signer => "signer",
         AccountConstraint::Writable => "writable",

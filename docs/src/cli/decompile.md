@@ -8,6 +8,7 @@ local ELF. It does not execute the program or need an RPC connection.
 cargo run --release -- decompile \
   --bytecodes-file test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so \
   --out-dir ./out
+./target/release/sol-azy explore ./out
 ```
 
 Add `--labeling` to use ELF symbols where available. Stripped programs and
@@ -20,15 +21,109 @@ or check the exit status before reading results from a previous run.
 
 | File | What to look for |
 | --- | --- |
-| `functions.json` | Program totals, function PCs, call edges, handler summaries, and CPI paths. Start here on large programs. |
+| `pseudocode.c` | C-like control flow and inferred names. The entrypoint, dispatchers and handler implementations come first. Inline excerpts follow the functions. |
+| `program.json` | [Navigation index](explore.md#read-the-index-directly) with handlers, direct callees and line ranges in `pseudocode.c`. |
+| `calls.dot` | Graphviz graph of the entire program. Use [`explore`](explore.md) for a smaller graph. |
+| `functions.json` | Program totals, function PCs, call edges, handler summaries, and CPI paths. |
 | `decompiled.txt` | Handler overview followed by every function, block, and instruction. Look for `[   42]` to locate slot 42. |
 | `semantic_ir.json` | Typed operations, data flow, branch destinations, annotations, confidence, and VM address evidence. |
 | `low_ir.json` | Decoded `raw_operation`, normalized `operation`, register reads and writes, reaching definitions, and the control flow graph. |
 
-All three JSON files use `schema_version: 2`. Consumers of the earlier semantic
-format should read the primary operation from `statement.operation` and inferred
+The two IR files and `functions.json` use schema version 2. The independent
+`program.json` navigation schema starts at version 1.
+Consumers of the earlier semantic format should read the primary operation from `statement.operation` and inferred
 patterns from `statement.annotations[]?`. An annotation can explain several
 instructions. It never replaces or adds to the instruction count.
+
+## Compare the same branch
+
+Both views come from one run of the addition example above. In
+`decompiled.txt`, slots 46–63 load two words, add them and keep the low
+32 bits. The jump at slot 51 takes the losing branch. At block 63 the listing
+records all six register merges, including the ones the program never uses.
+
+```text
+    [   46] r1 = load32(stack[-0xa8])
+    [   47] r2 = load32(stack[-0xa4])
+    [   48] r2 = add64(r2, r1)
+    [   49] r2 = lsh64(r2, 32)
+    [   50] r2 = rsh64(r2, 32)  # u32(add64(read_47, read_46))
+    [   51] if u32(add64(read_47, read_46)) != 1337: goto block_58 else block_52
+block_52:
+    [   52] r1 = 4294984672
+    [   54] r2 = 8
+    [   55] call_result_55 = log("You win!")
+    [   56] r1 = 987654321
+    [   57] goto block_63
+block_58:
+    [   58] r1 = 4294984680
+    [   60] r2 = 9
+    [   61] call_result_61 = log("You lose!")
+    [   62] r1 = 123456789
+block_63:
+    phi_block_63_r0 = phi(block_52: call_result_55, block_58: call_result_61)
+    phi_block_63_r1 = phi(block_52: 987654321, block_58: 123456789)
+    phi_block_63_r2 = phi(block_52: unknown<r2 after call at pc 55>, block_58: unknown<r2 after call at pc 61>)
+    phi_block_63_r3 = phi(block_52: unknown<r3 after call at pc 55>, block_58: unknown<r3 after call at pc 61>)
+    phi_block_63_r4 = phi(block_52: unknown<r4 after call at pc 55>, block_58: unknown<r4 after call at pc 61>)
+    phi_block_63_r5 = phi(block_52: unknown<r5 after call at pc 55>, block_58: unknown<r5 after call at pc 61>)
+    [   63] store64(stack[-0x68], phi_block_63_r1)
+```
+
+In `pseudocode.c`, the same branch reads as a test for the winning sum.
+The cast preserves truncation. The two assignments to `v63_1` show exactly
+which value reaches the shared store.
+
+```c
+u32 v46 = local_a8.u32;
+u32 v47 = local_a4.u32;
+if ((u32)(v47 + v46) == 1337) {
+    sol_log_("You win!");  // pc 55
+    v63_1 = 987654321;
+} else {
+    sol_log_("You lose!");  // pc 61
+    v63_1 = 123456789;
+}
+local_68.u64 = v63_1;
+```
+
+To find this region again, search for the log or the comparison. The
+`--code` query prints only the entrypoint, including the earlier length
+check and the loop that releases accounts.
+
+```sh
+./target/release/sol-azy explore out --search 'You win!'
+./target/release/sol-azy explore out --code
+grep -nF '[   51]' out/decompiled.txt
+wc -lc out/decompiled.txt out/pseudocode.c
+```
+
+### Read the C-like view
+
+Use it to understand control flow and choose where to inspect the evidence.
+It is pseudocode. It cannot recover the original Rust or C types and is
+unsuitable for recompilation or instruction counting.
+
+- `arg3` is an inferred input in r3. `entry_r0` is the incoming value of r0.
+  `v46` refers to a value produced at PC 46 and `ret_42` to the result of
+  a call at PC 42. A register can be reused without changing an older value.
+- `v63_1` is r1 at the join at block 63. `result_N` is the same convention
+  for r0. Tuple assignments read all right-hand sides before writing any
+  left-hand side, which matters when two loop variables swap.
+- `local_a8.u32` accesses four bytes at frame offset `-0xa8`. A stack name
+  identifies an offset and can overlap another access. `&local_a8` passes
+  its address. Arithmetic uses VM words, with explicit casts for narrower
+  or signed operations. `read_u64` reads a little-endian word.
+- Simple regions become `if`/`else`, early returns, loops or a `switch`.
+  A case constant is a number. Its comment shows the corresponding bytes in
+  wire order. Labels and `goto` remain for paths that cannot be safely nested.
+- Comments identify inferred checks, errors and CPI requests. A key pointer
+  can identify a read site even when the public key is unknown. A signer flag belongs to
+  requested account metadata. Signer seeds describe the invocation.
+  `?` and `unknown()` mark unavailable information.
+- `call_indirect`, `unresolved_call` and `unknown_syscall` retain unresolved
+  operations. Search follows resolved calls only. [Explore](explore.md)
+  explains how to read a handler, bound the depth and generate a graph.
 
 ## Compare arithmetic with the assembly
 
@@ -135,7 +230,7 @@ jq --argjson pc 5 '.functions[].blocks[].statements[]
   | select(.pc == $pc) | {pc, assembly, operation, evidence, annotations}' out/semantic_ir.json
 ```
 
-In pseudocode, `entry_r3` means the value in r3 on entry to the current function.
+In `decompiled.txt`, `entry_r3` means the value in r3 on entry to the current function.
 `read_42` refers to the value loaded at PC 42, even after a later write.
 `call_result_6` is the value of r0 after the call at PC 6. The JSON expression
 includes both the call's slot PC and its VM address.
@@ -147,7 +242,8 @@ appear in the listing and can have other incoming paths.
 
 ## Follow a handler
 
-Start with the **top-level** `instruction_handlers` array in either
+For a quick overview, run `./target/release/sol-azy explore out`.
+To examine the evidence, start with the **top-level** `instruction_handlers` array in either
 `functions.json` or `semantic_ir.json`. For an example with nine handlers,
 use the repository's `decompiler_anchor_corpus`.
 

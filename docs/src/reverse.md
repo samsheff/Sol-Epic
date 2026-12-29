@@ -19,6 +19,7 @@ This tooling is especially useful for:
 
 Use [`reverse`](cli/reverse.md) for these three views. Use [`decompile`](cli/decompile.md)
 for semantic IR, pseudocode and per-handler summaries of arithmetic, call paths and CPI requests.
+Use [`explore`](cli/explore.md) to select a dispatcher, read a single handler or graph paths to a keyword.
 
 ---
 

@@ -2,9 +2,7 @@ use super::low_ir::{
     AddressRange, BinaryOperator, CallTarget, ComparisonOperator, Expression, LowFunction,
     LowInstruction, LowOperation, LowProgram, MemoryWidth, Register, UnaryOperator, ValueLocation,
 };
-use super::recognizers::{
-    default_recognizers, lift_syscall, program_input_layouts, Recognition, RecognizerContext,
-};
+use super::recognizers::{default_recognizers, lift_syscall, Recognition, RecognizerContext};
 use super::summary::{summarize, FunctionEffects, HandlerEffects, OperationCounts};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -571,27 +569,31 @@ impl SemanticProgram {
     }
 }
 
+#[cfg(test)]
 pub fn build_semantic_ir(
     program: &LowProgram,
     rodata_bytes: &[u8],
     rodata_vm_address: u64,
 ) -> SemanticProgram {
-    let layouts = program_input_layouts(program);
-    let context = RecognizerContext {
+    build_from_context(&RecognizerContext {
         program,
         rodata_bytes,
         rodata_vm_address,
-        input_layouts: &layouts,
-    };
-    let recognizers = default_recognizers(&context);
+        input_layouts: &super::recognizers::program_input_layouts(program),
+    })
+}
+
+pub(super) fn build_from_context(context: &RecognizerContext) -> SemanticProgram {
+    let program = context.program;
+    let recognizers = default_recognizers(context);
     let mut functions = Vec::new();
 
     for function in &program.functions {
         let mut matches = Vec::new();
         for recognizer in &recognizers {
-            matches.extend(recognizer.recognize(&context, function));
+            matches.extend(recognizer.recognize(context, function));
         }
-        functions.push(build_semantic_function(&context, function, matches));
+        functions.push(build_semantic_function(context, function, matches));
     }
 
     let (counts, entrypoint_effects) = summarize(&mut functions);

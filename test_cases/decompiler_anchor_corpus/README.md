@@ -22,6 +22,22 @@ jq '.instruction_handlers[] |
   "$corpus/target/ir/functions.json"
 ```
 
+To move from the dispatcher to a single request, use the saved index.
+The last command writes a Graphviz graph of the path to the matching helper.
+
+```sh
+app=./target/release/sol-azy
+dir=test_cases/decompiler_anchor_corpus/target/ir
+"$app" explore "$dir"
+"$app" explore "$dir" --dispatcher --code
+"$app" explore "$dir" --handler send_tokens --depth 1
+"$app" explore "$dir" --handler send_tokens --search transfer_checked
+"$app" explore "$dir" --search transfer_checked --dot > "$dir/checked.dot"
+```
+
+See [Explore](../../docs/src/cli/explore.md) for the example output and
+the JSON format.
+
 The [integration test](../../tests/decompile.rs) builds in a temporary output
 directory and checks the CLI against the assembly. Run it with
 

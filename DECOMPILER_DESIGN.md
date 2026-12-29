@@ -16,9 +16,10 @@ loop header. It ends a block at `abort` or `sol_panic_` and removes the impossib
 fallthrough. It recomputes disconnected roots and dominance after these edits.
 
 For each element of `Analysis::instructions`, there is exactly one low instruction,
-one primary semantic statement, and one PC-labelled pseudocode instruction.
-Traversal order in the JSON is function, block, then instruction, all by slot PC.
-Pseudocode puts the entrypoint and recognized handler targets first.
+one primary semantic statement, and one PC-labelled instruction in
+`decompiled.txt`. Traversal order in the two IR files is function, block,
+then instruction, all by slot PC. The separate C-like reading view can
+combine several instructions in one expression.
 
 - `pc` is `Insn::ptr`. It counts eight-byte slots from the start of loaded text.
 - The statement carries the opcode, assembly, and a half-open VM evidence range.
@@ -37,10 +38,51 @@ Pseudocode puts the entrypoint and recognized handler targets first.
   unresolved call and an unknown syscall are counted separately. Complete
   opcode coverage gives no guarantee of complete high-level recognition.
 
-Schema v1 consumers need to move inference lookups to
+Consumers of semantic IR v1 need to move inference lookups to
 `statements[].annotations[]?.operation`. Primary operation counts now include
 previously omitted moves, arithmetic, loads, stores, calls and control flow.
 Every JSON output includes a schema version.
+
+## Reading and navigation
+
+The [C-like view](docs/src/cli/decompile.md#compare-the-same-branch) consumes
+the validated low and semantic programs with a shared input layout. It
+renders the entrypoint, dispatchers and called handlers before the remaining
+functions. Each inline handler also has a standalone excerpt. The original
+PC listing and all three schema v2 files remain available for verification.
+
+A backwards fixed point propagates live argument registers through the CFG
+and direct calls. Unresolved calls retain all five possible arguments. A
+second work list follows uses from observable operations to definitions,
+call results and register joins. Edge-specific simultaneous assignments
+represent live phis. The renderer keeps the PC of each read, fusing a read
+into an adjacent store only for a single use. It uses infix expressions,
+casts and explicit temporaries for large trees or potentially trapping
+arithmetic. Stack labels represent byte offsets, so differently sized
+accesses can overlap.
+
+Single-entry regions can be combined into straight-line code, conditionals
+and loops. A pair of single assignments to the same join variable can
+become a comparison or a short conditional expression. Calls and stores
+stay on their original paths.
+A chain of at least three annotated equality tests can become a
+switch when each reads the same prefix at the same width. Intermediate
+blocks must have a single predecessor, no intervening effects and no other
+consumer of the prefix read. The numeric case constant and wire bytes are
+displayed together. Remaining non-fallthrough edges use labelled jumps.
+An inline excerpt stops at its selected block boundary, marking any exit
+to another part of the dispatcher.
+
+[`program.json`](docs/src/cli/explore.md#read-the-index-directly) has an
+independent schema version, currently 1. It contains an adjacency list
+keyed by function start PC and ranges into `pseudocode.c`. The index
+stores inline arms separately, restricting their callees to the selected
+blocks. Reads of the pseudocode check its SHA-256 digest. A breadth-first
+walk records one shortest path to each function for exploration, with a
+visited set for cycles. The full `calls.dot` distinguishes actual calls,
+dispatch relationships and unresolved sites. A keyword graph retains the
+union of the shortest paths selected for the matching functions. These
+queries do not require the ELF or the instruction-sized IR files.
 
 ## Data flow
 
@@ -226,8 +268,11 @@ The native tests use checked-in
 ELFs. Synthetic tests compare arithmetic results with the pinned sBPF
 interpreter and exercise conflicts, malformed evidence, wrapper ambiguity,
 recursion and unknown operations. CLI tests compare every statement with the
-text disassembly, independently traverse handler edges and check pseudocode
-coverage. The stripped v3 test exercises called and inline arms with and
+text disassembly, independently traverse handler edges and check the PC
+listing. They also verify every body range, call site, syscall histogram
+and resolved graph edge against the disassembly. Separate tests cover
+loop-carried swaps, switch eligibility, depth limits, recursive paths,
+inline isolation and mismatched code and index files. The stripped v3 test exercises called and inline arms with and
 without ELF labels. Dispatcher regressions include a 128-`add64` inline arm
 with a transfer in a helper, changed enum numbering, malformed formatter
 tables, and conflicting processor evidence. The decompiler itself never

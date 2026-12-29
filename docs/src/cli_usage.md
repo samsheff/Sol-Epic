@@ -6,7 +6,8 @@ sol-azy provides a command-line interface (CLI) for interacting with Solana prog
 - Generate Anchor programs audit-friendly summary
 - Running static analysis
 - Reversing compiled bytecode
-- Decompiling sBPF into semantic IR and pseudocode
+- Decompiling sBPF into semantic IR and C-like pseudocode
+- Browsing handlers, searching pseudocode and exporting call graphs
 - Modifying CFG .dot files
 - Fetching deployed bytecode
 - (Future) Fuzzing and testing support
@@ -65,10 +66,23 @@ cargo run -- reverse --mode both --out-dir ./out --bytecodes-file ./program.so -
 
 ### [`decompile`](cli/decompile.md)
 
-Trace handlers, arithmetic and cross-program invocations back to individual instructions. Start with `functions.json` for a summary.
+Read the program in `pseudocode.c`. Trace arithmetic and cross-program invocations back to individual instructions in `decompiled.txt`.
 
 ```sh
 cargo run --release -- decompile --bytecodes-file ./program.so --out-dir ./out
+```
+
+---
+
+### [`explore`](cli/explore.md)
+
+Start at the dispatcher, select a handler or search every function. The tool
+prints a tree, selected code, search hits or Graphviz DOT to standard output.
+
+```sh
+cargo run --release -- explore ./out
+cargo run --release -- explore ./out --handler '#0' --depth 1
+cargo run --release -- explore ./out --search sol_invoke --dot > invokes.dot
 ```
 
 ---
@@ -125,7 +139,8 @@ To get started with sol-azy:
 2. [Build your project](cli/build.md)
 3. [Run static analysis](cli/sast.md)
 4. [Reverse engineer the bytecode](cli/reverse.md)
-5. [Trace handler effects](cli/decompile.md)
+5. [Decompile a program](cli/decompile.md)
+6. [Explore handlers and call paths](cli/explore.md)
 
 ---
 

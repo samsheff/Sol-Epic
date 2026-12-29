@@ -62,5 +62,9 @@ pub fn run(command: &DecompileCmd) -> Result<()> {
         stats.total_low_operations, stats.arithmetic, stats.add64, stats.cpi_calls, stats.token_transfers,
         stats.system_transfers, stats.unresolved_calls, stats.unknown_syscalls,
     );
+    info!(
+        "Read pseudocode.c or browse handlers with sol-azy explore {:?}",
+        command.out_dir
+    );
     Ok(())
 }

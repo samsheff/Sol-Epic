@@ -72,7 +72,9 @@ pub enum Commands {
         #[clap(long = "only-entrypoint", action)]
         only_entrypoint: bool,
     },
-    /// Lift a compiled Solana sBPF ELF into semantic IR and readable pseudocode.
+    /// Decompile an sBPF ELF into C-like pseudocode, a call graph and validated IR.
+    ///
+    /// Run `sol-azy explore <OUT_DIR>` to browse handlers and search their code.
     Decompile {
         #[clap(long = "out-dir")]
         out_dir: String,
@@ -83,6 +85,8 @@ pub enum Commands {
         #[clap(long = "labeling", action)]
         labeling: bool,
     },
+    /// Browse a decompilation by dispatcher, handler, call depth, or keyword.
+    Explore(commands::explore_command::ExploreCmd),
     // example: cargo run -- dotting -c functions.json -f cfg.dot -r cfg_reduced.dot
     Dotting {
         #[clap(

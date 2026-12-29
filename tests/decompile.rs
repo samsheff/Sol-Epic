@@ -48,11 +48,13 @@ struct Observed<'a> {
     calls: BTreeMap<u64, u64>,
     unresolved: Vec<u64>,
     invokes: BTreeSet<u64>,
+    syscall_pcs: BTreeSet<u64>,
 }
 
 impl<'a> Observed<'a> {
     fn add(&mut self, other: &Self) {
         self.invokes.extend(&other.invokes);
+        self.syscall_pcs.extend(&other.syscall_pcs);
         self.calls.extend(&other.calls);
         self.unresolved.extend(&other.unresolved);
         for (op, n) in &other.mnemonics {
@@ -147,6 +149,7 @@ fn check_disassembly(out: &Path) -> Value {
                 for histogram in [&mut program, &mut *current, &mut *block_observations] {
                     *histogram.mnemonics.entry(mnemonic).or_default() += 1;
                     if mnemonic == "syscall" {
+                        histogram.syscall_pcs.insert(pc);
                         let syscall = line.split_whitespace().nth(1).unwrap();
                         *histogram.syscalls.entry(syscall).or_default() += 1;
                         if syscall.starts_with("sol_invoke_signed_") {
@@ -291,6 +294,7 @@ fn check_disassembly(out: &Path) -> Value {
             scopes.push((dispatcher, effects, Some(inline)));
         }
     }
+    check_navigation(out, &index, &observed, &scopes);
     for (root, effects, inline) in scopes {
         let scope = |pc: u64| {
             if pc == root {
@@ -332,6 +336,149 @@ fn check_disassembly(out: &Path) -> Value {
     index
 }
 
+// Check new ranges and call edges against the disassembly, independently of
+// the code which computes the semantic summaries and navigation records.
+fn check_navigation(
+    out: &Path,
+    index: &Value,
+    observed: &BTreeMap<u64, Observed<'_>>,
+    scopes: &[(u64, &Value, Option<Observed<'_>>)],
+) {
+    let code = fs::read_to_string(out.join("pseudocode.c")).unwrap();
+    let lines = code.lines().collect::<Vec<_>>();
+    let dot = fs::read_to_string(out.join("calls.dot")).unwrap();
+    let edges = dot.lines().map(str::trim).collect::<BTreeSet<_>>();
+    let program = read_json(out, "program.json");
+    assert_eq!(program["schema_version"], 1);
+    for field in ["entrypoint_pc", "sbpf_version", "text_vm_address"] {
+        assert_eq!(program[field], index[field]);
+    }
+    let functions = program["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), observed.len());
+    assert_eq!(functions[0]["pc"], index["entrypoint_pc"]);
+    let mut last = 0;
+    let mut check_body = |body: &Value, id: String, sites: &Observed| {
+        let start = body["first_line"].as_u64().unwrap() as usize;
+        let end = body["last_line"].as_u64().unwrap() as usize;
+        assert!(start > last && end > start && end <= lines.len());
+        last = end;
+        let section = &lines[start - 1..end];
+        assert_eq!(section.last().unwrap(), &"}");
+        let mut rendered = BTreeSet::new();
+        for line in section {
+            if let Some((_, pc)) = line.rsplit_once(";  // pc ") {
+                assert!(
+                    rendered.insert(pc.parse::<u64>().unwrap()),
+                    "repeated call in {id}"
+                );
+            }
+            if let Some(label) = line
+                .trim()
+                .strip_prefix("goto block_")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                assert!(
+                    section.contains(&format!("block_{label}:").as_str()),
+                    "dangling goto in {id}"
+                );
+            }
+        }
+        let expected = sites
+            .calls
+            .keys()
+            .chain(&sites.unresolved)
+            .chain(&sites.syscall_pcs)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(rendered, expected, "wrong call sites in {id}");
+        assert_eq!(
+            body["syscalls"],
+            serde_json::to_value(&sites.syscalls).unwrap()
+        );
+        assert_eq!(
+            body["unresolved_call_pcs"],
+            serde_json::to_value(&sites.unresolved).unwrap()
+        );
+        let calls = body["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), sites.calls.len());
+        for (call, (&site, &target)) in calls.iter().zip(&sites.calls) {
+            assert_eq!(call["pc"], site);
+            assert_eq!(call["target_pc"], target);
+            assert!(edges.contains(format!("{id} -> f{target} [label=\"{site}\"];").as_str()));
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for function in functions {
+        let pc = function["pc"].as_u64().unwrap();
+        assert!(seen.insert(pc));
+        let first = function["first_line"].as_u64().unwrap() as usize;
+        let label = function["label"].as_str().unwrap();
+        assert!(lines[first - 1].starts_with(&format!("u64 {label}(")));
+        check_body(function, format!("f{pc}"), &observed[&pc]);
+    }
+    let expected = index["instruction_handlers"].as_array().unwrap();
+    let handlers = program["handlers"].as_array().unwrap();
+    assert_eq!(handlers.len(), expected.len());
+    for (i, (h, original)) in handlers.iter().zip(expected).enumerate() {
+        assert_eq!(h["name"], original["target_name"]);
+        for key in [
+            "dispatcher_pc",
+            "branch_pc",
+            "target_pc",
+            "match_block",
+            "target_kind",
+            "basis",
+            "confidence",
+        ] {
+            assert_eq!(h[key], original[key]);
+        }
+        let tag = original["discriminator"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_u64().unwrap() as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(h["discriminator"], format!("0x{}", hex::encode(tag)));
+        if let Some(inline) = &scopes[i].2 {
+            assert_eq!(
+                h["inline_block_pcs"],
+                original["effects"]["inline_block_pcs"]
+            );
+            check_body(&h["inline"], format!("h{i}"), inline);
+        } else {
+            assert!(h.get("inline").is_none());
+        }
+    }
+    assert_eq!(last, lines.len());
+}
+
+fn explore(out: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_sol-azy"))
+        .arg("explore")
+        .arg(out)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn explore_error(out: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_sol-azy"))
+        .arg("explore")
+        .arg(out)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{args:?}");
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).unwrap()
+}
+
 #[test]
 fn native_elfs_match_every_disassembled_instruction() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -342,6 +489,21 @@ fn native_elfs_match_every_disassembled_instruction() {
             analyze(&dir.join(file), temp.path(), label);
             let index = check_disassembly(temp.path());
             assert!(index["instruction_handlers"].as_array().unwrap().is_empty());
+            let entry = explore(temp.path(), &["--code"]);
+            assert!(entry.starts_with("u64 entrypoint("));
+            assert!(entry.contains("if ((u32)(v47 + v46) == 1337) {"));
+            assert!(entry.contains("You win!") && entry.contains("You lose!"));
+            assert!(entry.contains("} else {") && entry.contains("while ("));
+            assert!(!entry.contains("phi_block") && !entry.contains("goto "));
+            let summary = explore(temp.path(), &[]);
+            assert!(summary.contains("No discriminator") && summary.contains("entrypoint"));
+            assert!(explore_error(temp.path(), &["--dispatcher"]).contains("no dispatcher"));
+            let hit = explore(temp.path(), &["--search", "you WIN!"]);
+            assert!(
+                hit.contains("entrypoint")
+                    && hit.contains("You win!")
+                    && !hit.contains("You lose!")
+            );
             assert!(
                 index["entrypoint_effects"]["reachable"]["arithmetic"]
                     .as_u64()
@@ -377,6 +539,9 @@ fn both_commands_return_failure_for_invalid_input() {
     }
     assert!(!temp.path().join("disassembly.out").exists());
     assert!(!temp.path().join("semantic_ir.json").exists());
+    for name in ["program.json", "pseudocode.c", "calls.dot"] {
+        assert!(!temp.path().join(name).exists());
+    }
 }
 
 #[test]
@@ -394,6 +559,36 @@ fn anchor_handlers_distinguish_requests_to_a_shared_invoke_helper() {
         .arg(out));
     analyze(&out.join("decompiler_anchor_corpus.so"), out, false);
     let index = check_disassembly(out);
+    let dispatch = explore(out, &["--dispatcher", "--code"]);
+    assert!(dispatch.contains("send_tokens") && dispatch.contains("move_tokens"));
+    assert!(dispatch.contains("wire 0x34dfb1eb87ab4960"));
+    let via = explore(&out.join("program.json"), &["--search", "transfer_checked"]);
+    assert!(via.contains("via send_tokens") && !via.contains("move_tokens"));
+    let graph = explore(out, &["--search", "transfer_checked", "--dot"]);
+    assert!(graph.contains("send_tokens") && !graph.contains("move_tokens"));
+    let hit = explore(
+        out,
+        &["--handler", "send_tokens", "--search", "transfer_checked"],
+    );
+    assert!(hit.contains("send_tokens") && hit.contains("token.transfer_checked("));
+    assert!(hit.contains("-->") && hit.contains("pseudocode.c:"));
+    assert!(explore_error(
+        out,
+        &["--handler", "move_tokens", "--search", "transfer_checked"]
+    )
+    .contains("no matches"));
+    assert!(explore_error(
+        out,
+        &[
+            "--handler",
+            "send_tokens",
+            "--depth",
+            "0",
+            "--search",
+            "transfer_checked"
+        ]
+    )
+    .contains("no matches"));
     let ir = read_json(out, "semantic_ir.json");
     let statements = ir["functions"]
         .as_array()
@@ -676,6 +871,17 @@ fn c_sdk_dispatch_without_accounts_matches_source_and_llvm() {
             );
         }
         assert_eq!(tags, BTreeSet::from([0, 2, 7]), "{flags}");
+        let update = explore(temp.path(), &["--handler", "0x02", "--code"]);
+        assert!(
+            update.contains("* 5 + 3") && update.contains("sol_set_return_data("),
+            "{update}"
+        );
+        let zero = explore(temp.path(), &["--handler", "0x00", "--code"]);
+        assert!(!zero.contains("sol_set_return_data("), "{zero}");
+        assert!(
+            explore_error(temp.path(), &["--handler", "0x07", "--search", "* 5"])
+                .contains("no matches")
+        );
         if flags == "-O2" {
             // Simulate a shared error in the annotation and both indexes.
             // No instruction, branch, block, action or total has changed.
@@ -791,6 +997,31 @@ fn stripped_v3_dispatch_exports_both_inline_and_called_handlers() {
         let index = check_disassembly(out.path());
         let handlers = index["instruction_handlers"].as_array().unwrap();
         assert_eq!(handlers.len(), 2);
+        let overview = explore(out.path(), &[]);
+        assert!(overview.contains("0x00") && overview.contains("0x0c"));
+        assert_eq!(
+            explore(out.path(), &["--dispatcher", "--code"]),
+            explore(out.path(), &["--function", "0", "--code"])
+        );
+        let arm = explore(out.path(), &["--handler", "0x00", "--code"]);
+        assert!(arm.contains("case 0x00:") && arm.contains("+ 1") && !arm.contains("* 3"));
+        assert_eq!(arm, explore(out.path(), &["--handler", "#0", "--code"]));
+        let implementation = explore(out.path(), &["--handler", "0x0c", "--code"]);
+        assert_eq!(
+            implementation,
+            explore(out.path(), &["--function", "12", "--code"])
+        );
+        assert!(implementation.contains("* 3"));
+        let dot = explore(out.path(), &["--handler", "0x00", "--dot"]);
+        assert!(!dot.contains("f12") && dot.contains("inline block 6"));
+        assert_eq!(
+            explore(out.path(), &["--dot"]),
+            fs::read_to_string(out.path().join("calls.dot")).unwrap()
+        );
+        assert!(explore_error(out.path(), &["--handler", "0x09"]).contains("no handler"));
+        assert!(explore_error(out.path(), &["--function", "999"]).contains("no function"));
+        assert!(!explore(out.path(), &["--function", "0", "--depth", "0"]).contains("@8 ->"));
+        assert!(explore(out.path(), &["--function", "0", "--depth", "1"]).contains("@8 ->"));
         assert_eq!(handlers[0]["discriminator"], serde_json::json!([0]));
         assert_eq!(handlers[0]["target_kind"], "inline_block");
         assert_eq!(handlers[0]["target_pc"], 6);
@@ -868,4 +1099,41 @@ fn borsh_handlers_start_in_the_selected_processor_arm() {
             assert_eq!(tags, BTreeSet::from([0, 1, 2, 3]), "{arch} {features}");
         }
     }
+}
+
+#[test]
+fn explore_rejects_bad_indexes_and_mismatched_pseudocode() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let path = out.join("program.json");
+    assert!(explore_error(out, &[]).contains("Run decompile first"));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test_cases/base_sbf_addition_checker/bytecodes/addition_checker.so");
+    analyze(&fixture, out, false);
+    let index = read_json(out, "program.json");
+    fs::write(out.join("pseudocode.c"), "different program").unwrap();
+    assert!(explore_error(out, &["--code"]).contains("does not match"));
+    // Tree and graph queries only need the index.
+    assert!(explore(out, &["--dot"]).starts_with("digraph"));
+    for (field, value, message) in [
+        ("schema_version", serde_json::json!(9), "unsupported"),
+        (
+            "entrypoint_pc",
+            serde_json::json!(999999),
+            "missing entrypoint",
+        ),
+    ] {
+        let mut bad = index.clone();
+        bad[field] = value;
+        fs::write(&path, bad.to_string()).unwrap();
+        assert!(explore_error(out, &[]).contains(message));
+    }
+    let mut bad = index.clone();
+    bad["functions"][0]["first_line"] = Value::from(0);
+    fs::write(&path, bad.to_string()).unwrap();
+    assert!(explore_error(out, &[]).contains("line range"));
+    let mut bad = index;
+    bad["functions"][0]["calls"][0]["target_pc"] = Value::from(999999);
+    fs::write(&path, bad.to_string()).unwrap();
+    assert!(explore_error(out, &[]).contains("missing function"));
 }

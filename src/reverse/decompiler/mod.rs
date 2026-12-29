@@ -1,6 +1,8 @@
 pub mod cpi;
 pub mod dataflow;
 pub mod low_ir;
+pub mod navigation;
+mod pseudocode;
 pub mod recognizers;
 pub mod render;
 pub mod semantic;
@@ -9,10 +11,8 @@ mod trace;
 mod validation;
 
 use self::{
-    dataflow::normalize_program,
-    low_ir::build_low_ir,
-    render::render_pseudocode,
-    semantic::{build_semantic_ir, SemanticProgram},
+    dataflow::normalize_program, low_ir::build_low_ir, render::render_pseudocode,
+    semantic::SemanticProgram,
 };
 use crate::reverse::{analyze_executable, load_executable, OutputFile};
 use anyhow::{Context, Result};
@@ -43,45 +43,54 @@ pub fn decompile_program(
     out_dir: impl AsRef<Path>,
     labeling: bool,
 ) -> Result<DecompilationStats> {
-    fs::create_dir_all(out_dir.as_ref()).with_context(|| {
-        format!(
-            "failed to create output directory {}",
-            out_dir.as_ref().display()
-        )
-    })?;
+    let out_dir = out_dir.as_ref();
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
     let executable = load_executable(target_bytecode.as_ref(), labeling)?;
     let analysis = analyze_executable(&executable)?;
     let mut low_ir = build_low_ir(&executable, &analysis);
     normalize_program(&mut low_ir);
 
     let ro_region = executable.get_ro_region();
-    let semantic_ir = build_semantic_ir(&low_ir, executable.get_ro_section(), ro_region.vm_addr);
+    let context = recognizers::RecognizerContext {
+        program: &low_ir,
+        rodata_bytes: executable.get_ro_section(),
+        rodata_vm_address: ro_region.vm_addr,
+        input_layouts: &recognizers::program_input_layouts(&low_ir),
+    };
+    let semantic_ir = semantic::build_from_context(&context);
     validation::validate_coverage(&analysis, &low_ir, &semantic_ir)?;
+    write_json(out_dir.join(OutputFile::LowIr.default_filename()), &low_ir)?;
     write_json(
-        out_dir.as_ref().join(OutputFile::LowIr.default_filename()),
-        &low_ir,
-    )?;
-    write_json(
-        out_dir
-            .as_ref()
-            .join(OutputFile::SemanticIr.default_filename()),
+        out_dir.join(OutputFile::SemanticIr.default_filename()),
         &semantic_ir,
     )?;
     write_json(
-        out_dir
-            .as_ref()
-            .join(OutputFile::Functions.default_filename()),
+        out_dir.join(OutputFile::Functions.default_filename()),
         &semantic_ir.function_index(),
     )?;
-    let mut output = File::create(
-        out_dir
-            .as_ref()
-            .join(OutputFile::Decompiled.default_filename()),
+    fs::write(
+        out_dir.join(OutputFile::Decompiled.default_filename()),
+        render_pseudocode(&semantic_ir),
     )
-    .context("failed to create decompiled pseudocode output")?;
-    output
-        .write_all(render_pseudocode(&semantic_ir).as_bytes())
-        .context("failed to write decompiled pseudocode")?;
+    .context("failed to write decompiled pseudocode")?;
+
+    let (program, code) = navigation::build(&context, &semantic_ir);
+    let graph = navigation::Graph::new(&program)?;
+    fs::write(
+        out_dir.join(OutputFile::Pseudocode.default_filename()),
+        code,
+    )
+    .context("failed to write C-like pseudocode")?;
+    fs::write(
+        out_dir.join(OutputFile::CallGraph.default_filename()),
+        graph.dot(None),
+    )
+    .context("failed to write call graph")?;
+    write_json(
+        out_dir.join(OutputFile::Program.default_filename()),
+        &program,
+    )?;
 
     Ok(stats(&semantic_ir))
 }

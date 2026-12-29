@@ -15,6 +15,8 @@ text, entrypoint, function registry, and read-only memory.
 4. [Decompilation](../cli/decompile.md) adds typed operations, propagated
    values, annotations and function summaries. Its call graph records
    resolved function calls separately from the block graph.
+5. [Explore](../cli/explore.md) reads the saved index, follows a handler
+   through direct calls and extracts matching C-like pseudocode.
 
 Run both commands against the same binary and with the same label setting
 to cross-check a program.

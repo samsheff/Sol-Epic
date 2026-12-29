@@ -1,5 +1,7 @@
 mod dispatch;
+mod pseudocode;
 
+use super::semantic::build_semantic_ir;
 use super::*;
 use solana_sbpf::{elf::Executable, verifier::RequisiteVerifier};
 use test_utils::{create_vm, TestContextObject};
@@ -17,6 +19,9 @@ fn decompiles_native_fixture_end_to_end() {
     assert!(stats.functions > 1);
     for output in [
         OutputFile::Decompiled,
+        OutputFile::Program,
+        OutputFile::Pseudocode,
+        OutputFile::CallGraph,
         OutputFile::SemanticIr,
         OutputFile::LowIr,
         OutputFile::Functions,
