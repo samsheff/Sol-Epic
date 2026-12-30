@@ -161,7 +161,7 @@ or check the exit status before reading results from a previous run.</p>
 <h2 id="choose-an-output"><a class="header" href="#choose-an-output">Choose an output</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>File</th><th>What to look for</th></tr></thead><tbody>
 <tr><td><code>pseudocode.c</code></td><td>C-like control flow and inferred names. The entrypoint, dispatchers and handler implementations come first. Inline excerpts follow the functions.</td></tr>
-<tr><td><code>program.json</code></td><td><a href="explore.html#read-the-index-directly">Navigation index</a> with handlers, direct callees and line ranges in <code>pseudocode.c</code>.</td></tr>
+<tr><td><code>program.json</code></td><td><a href="explore.html#read-the-index-directly">Navigation index</a> with handlers, call edges, <a href="explore.html#look-up-a-pc-in-json">reverse reachability</a> and line ranges in <code>pseudocode.c</code>.</td></tr>
 <tr><td><code>calls.dot</code></td><td>Graphviz graph of the entire program. Use <a href="explore.html"><code>explore</code></a> for a smaller graph.</td></tr>
 <tr><td><code>functions.json</code></td><td>Program totals, function PCs, call edges, handler summaries, and CPI paths.</td></tr>
 <tr><td><code>decompiled.txt</code></td><td>Handler overview followed by every function, block, and instruction. Look for <code>[   42]</code> to locate slot 42.</td></tr>
@@ -436,6 +436,8 @@ the first decoded tag through both stages.</p>
 <li>Each function's <code>effects.counts</code> covers its own instructions. Its
 <code>effects.direct_calls</code> lists resolved call PCs and target function PCs.
 Use <code>effects.unresolved_call_pcs</code> to locate calls without a resolved target.
+<a href="explore.html#trace-a-pc-back-to-its-handlers">Trace a function or unresolved call back to its handlers</a>
+with <code>explore out --function PC --reverse</code> or <code>explore out --unresolved PC</code>.
 For <code>callx</code>, <code>operation.target.register</code> identifies the encoded register and
 <code>operation.target_value</code> shows its value before the call. Follow a load's
 <code>pc</code> to inspect the read that supplied the function pointer.</li>
