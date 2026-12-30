@@ -22,7 +22,7 @@ or check the exit status before reading results from a previous run.
 | File | What to look for |
 | --- | --- |
 | `pseudocode.c` | C-like control flow and inferred names. The entrypoint, dispatchers and handler implementations come first. Inline excerpts follow the functions. |
-| `program.json` | [Navigation index](explore.md#read-the-index-directly) with handlers, direct callees and line ranges in `pseudocode.c`. |
+| `program.json` | [Navigation index](explore.md#read-the-index-directly) with handlers, call edges, [reverse reachability](explore.md#look-up-a-pc-in-json) and line ranges in `pseudocode.c`. |
 | `calls.dot` | Graphviz graph of the entire program. Use [`explore`](explore.md) for a smaller graph. |
 | `functions.json` | Program totals, function PCs, call edges, handler summaries, and CPI paths. |
 | `decompiled.txt` | Handler overview followed by every function, block, and instruction. Look for `[   42]` to locate slot 42. |
@@ -351,6 +351,8 @@ jq 'first(.functions[].blocks[].statements[] | .annotations[]?
 - Each function's `effects.counts` covers its own instructions. Its
   `effects.direct_calls` lists resolved call PCs and target function PCs.
   Use `effects.unresolved_call_pcs` to locate calls without a resolved target.
+  [Trace a function or unresolved call back to its handlers](explore.md#trace-a-pc-back-to-its-handlers)
+  with `explore out --function PC --reverse` or `explore out --unresolved PC`.
   For `callx`, `operation.target.register` identifies the encoded register and
   `operation.target_value` shows its value before the call. Follow a load's
   `pc` to inspect the read that supplied the function pointer.

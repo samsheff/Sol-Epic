@@ -75,7 +75,7 @@ pub fn decompile_program(
     )
     .context("failed to write decompiled pseudocode")?;
 
-    let (program, code) = navigation::build(&context, &semantic_ir);
+    let (mut program, code) = navigation::build(&context, &semantic_ir);
     let graph = navigation::Graph::new(&program)?;
     fs::write(
         out_dir.join(OutputFile::Pseudocode.default_filename()),
@@ -87,6 +87,7 @@ pub fn decompile_program(
         graph.dot(None),
     )
     .context("failed to write call graph")?;
+    program.reverse_reachability = Some(graph.reverse);
     write_json(
         out_dir.join(OutputFile::Program.default_filename()),
         &program,

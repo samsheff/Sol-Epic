@@ -85,7 +85,7 @@ pub enum Commands {
         #[clap(long = "labeling", action)]
         labeling: bool,
     },
-    /// Browse a decompilation by dispatcher, handler, call depth, or keyword.
+    /// Browse a decompilation, search code or trace calls back to handlers.
     Explore(commands::explore_command::ExploreCmd),
     // example: cargo run -- dotting -c functions.json -f cfg.dot -r cfg_reduced.dot
     Dotting {

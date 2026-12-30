@@ -84,6 +84,18 @@ dispatch relationships and unresolved sites. A keyword graph retains the
 union of the shortest paths selected for the matching functions. These
 queries do not require the ELF or the instruction-sized IR files.
 
+The additive [reverse index](docs/src/cli/explore.md#look-up-a-pc-in-json)
+records every incoming call site once per physical instruction. A separate
+walk from each handler assigns its index to the functions and unresolved
+calls it reaches. Inline roots contribute only their selected calls.
+Their dispatcher records the arms it contains separately, so siblings
+can share a continuation without inheriting each other's private calls.
+Entrypoint reachability is independent of handler recognition. Unresolved
+calls retain their owning function and stop the path at the call PC.
+The explorer checks the saved map against forward edges and reconstructs
+it for older v1 files. It builds shortest paths on demand, keeping shared
+helpers and cycles out of the serialized path data.
+
 ## Data flow
 
 `low_ir.json` contains typed raw and normalized operations, reads, writes,

@@ -27,6 +27,15 @@ pub struct ExploreCmd {
     #[arg(long)]
     pub function: Option<String>,
 
+    /// Trace a function back to its handlers. Without a function, list unresolved
+    /// call sites and their handlers. Add --handler to filter the list.
+    #[arg(long, conflicts_with_all = ["depth", "code", "search"])]
+    pub reverse: bool,
+
+    /// Trace an unresolved call by decimal slot PC. Add --code for the call in context.
+    #[arg(long, value_name = "PC", conflicts_with_all = ["dispatcher", "handler", "function", "depth", "search"])]
+    pub unresolved: Option<usize>,
+
     /// Follow at most N direct calls from the root. 0 shows the root alone.
     #[arg(long)]
     pub depth: Option<usize>,
@@ -39,7 +48,7 @@ pub struct ExploreCmd {
     #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub search: Option<String>,
 
-    /// Print Graphviz DOT. With --search, keep shortest paths to hits from the selected root or entrypoint.
+    /// Print Graphviz DOT. Search and reverse queries keep shortest paths to matches.
     #[arg(long)]
     pub dot: bool,
 }
@@ -62,6 +71,25 @@ pub fn run(cmd: &ExploreCmd) -> Result<()> {
     let program: Program =
         serde_json::from_str(&read(OutputFile::Program)?).context("invalid program.json")?;
     let graph = Graph::new(&program)?;
+    let output = query(cmd, &graph, || read(OutputFile::Pseudocode))?;
+    match io::stdout().lock().write_all(output.as_bytes()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn query(
+    cmd: &ExploreCmd,
+    graph: &Graph<'_>,
+    code: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    if let Some(site) = cmd.unresolved {
+        let code = cmd.code.then(code).transpose()?;
+        return graph.unresolved_site(site, cmd.dot, code.as_deref());
+    }
+    if cmd.reverse && !cmd.dispatcher && cmd.function.is_none() {
+        return graph.unresolved_list(cmd.handler.as_deref(), cmd.dot);
+    }
     let scoped = cmd.dispatcher
         || cmd.handler.is_some()
         || cmd.function.is_some()
@@ -73,6 +101,9 @@ pub fn run(cmd: &ExploreCmd) -> Result<()> {
     } else {
         graph.root(cmd.handler.as_deref(), cmd.function.as_deref())?
     };
+    if cmd.reverse {
+        return Ok(graph.reverse_function(root.pc, cmd.dot));
+    }
     let default_depth = if cmd.code {
         0
     } else if cmd.search.is_some() || cmd.dot {
@@ -81,21 +112,17 @@ pub fn run(cmd: &ExploreCmd) -> Result<()> {
         1
     };
     let walk = scoped.then(|| graph.walk(root, cmd.depth.unwrap_or(default_depth)));
-    let output = if let Some(term) = &cmd.search {
-        graph.search(&read(OutputFile::Pseudocode)?, walk.as_ref(), term, cmd.dot)?
+    if let Some(term) = &cmd.search {
+        graph.search(&code()?, walk.as_ref(), term, cmd.dot)
     } else if cmd.dot {
-        graph.dot(walk.as_ref())
+        Ok(graph.dot(walk.as_ref()))
     } else if let Some(walk) = &walk {
         if cmd.code {
-            graph.code(&read(OutputFile::Pseudocode)?, walk)?
+            graph.code(&code()?, walk)
         } else {
-            graph.tree(walk)
+            Ok(graph.tree(walk))
         }
     } else {
-        graph.overview()
-    };
-    match io::stdout().lock().write_all(output.as_bytes()) {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        result => Ok(result?),
+        Ok(graph.overview())
     }
 }

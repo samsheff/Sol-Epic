@@ -141,6 +141,7 @@ dir=test_cases/decompiler_anchor_corpus/target/ir
 "$app" explore "$dir" --handler send_tokens --depth 1
 "$app" explore "$dir" --handler send_tokens --code
 "$app" explore "$dir" --search transfer_checked
+"$app" explore "$dir" --reverse --handler send_tokens
 "$app" explore "$dir" --search transfer_checked --dot > transfer.dot
 dot -Tsvg transfer.dot -o transfer.svg
 ```
@@ -148,6 +149,20 @@ dot -Tsvg transfer.dot -o transfer.svg
 Only the last command needs Graphviz. [Explore](docs/src/cli/explore.md)
 reads the compact `program.json` index and uses `pseudocode.c` for code and
 search. It works offline without the ELF. `calls.dot` holds the full call graph.
+
+To [trace a PC back to its handlers](docs/src/cli/explore.md#trace-a-pc-back-to-its-handlers),
+use a function start PC from search or a call site from `--reverse`.
+These example PCs come from the reference Anchor build.
+
+```sh
+"$app" explore "$dir" --function 19730 --reverse
+"$app" explore "$dir" --unresolved 7066 --code
+"$app" explore "$dir" --unresolved 29242 --dot > shared.dot
+```
+
+The `reverse_reachability` map in `program.json` includes every function
+and unresolved call site. Each path stops at the last known instruction.
+
 For instruction totals and CPI evidence, see [the decompile guide](docs/src/cli/decompile.md).
 With Solana's `llvm-objdump` on your path, run
 `python3 scripts/check_decompile.py program.so ./out` to

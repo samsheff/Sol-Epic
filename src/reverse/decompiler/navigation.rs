@@ -3,6 +3,8 @@
 
 mod graph;
 pub use graph::Graph;
+mod reachability;
+pub use reachability::ReverseReachability;
 
 use super::{
     pseudocode::Printer,
@@ -29,6 +31,10 @@ pub struct Program {
     pub text_vm_address: u64,
     pub handlers: Vec<Handler>,
     pub functions: Vec<Function>,
+    /// Absent in early schema-v1 indexes. The explorer can reconstruct it
+    /// using only the forward edges and the inline handler bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_reachability: Option<ReverseReachability>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -182,6 +188,7 @@ pub(super) fn build(context: &RecognizerContext, program: &SemanticProgram) -> (
             text_vm_address: program.text_vm_address,
             handlers,
             functions,
+            reverse_reachability: None,
         },
         listing.code,
     )

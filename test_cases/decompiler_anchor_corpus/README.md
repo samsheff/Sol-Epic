@@ -35,6 +35,11 @@ dir=test_cases/decompiler_anchor_corpus/target/ir
 "$app" explore "$dir" --search transfer_checked --dot > "$dir/checked.dot"
 ```
 
+Use `"$app" explore "$dir" --reverse --handler send_tokens` to list
+unresolved sites reachable through that handler. In the reference build,
+`--unresolved 7066` leads back to `send_tokens` alone and
+`--unresolved 29242` finds seven handlers. For a resolved helper, use
+`--function 19730 --reverse` to recover the path to the checked transfer.
 See [Explore](../../docs/src/cli/explore.md) for the example output and
 the JSON format.
 

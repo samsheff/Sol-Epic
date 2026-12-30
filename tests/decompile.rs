@@ -450,6 +450,86 @@ fn check_navigation(
         }
     }
     assert_eq!(last, lines.len());
+    check_reverse(&program, observed, scopes);
+}
+
+// Reconstruct attribution from disassembled instructions and selected blocks.
+// This also checks disconnected functions and entrypoint-only programs.
+fn check_reverse(
+    program: &Value,
+    observed: &BTreeMap<u64, Observed<'_>>,
+    scopes: &[(u64, &Value, Option<Observed<'_>>)],
+) {
+    let entry = program["entrypoint_pc"].as_u64().unwrap();
+    let handlers = program["handlers"].as_array().unwrap();
+    let mut from_entry = BTreeSet::new();
+    let mut callers = BTreeMap::<u64, Vec<Value>>::new();
+    let mut by_function = BTreeMap::<u64, Vec<usize>>::new();
+    let mut by_site = BTreeMap::<u64, Vec<usize>>::new();
+    let mut inline_arms = BTreeMap::<u64, Vec<usize>>::new();
+    let mut stack = vec![entry];
+    while let Some(pc) = stack.pop() {
+        if from_entry.insert(pc) {
+            stack.extend(observed[&pc].calls.values().copied());
+        }
+    }
+    for (&caller, body) in observed {
+        for (&site, &target) in &body.calls {
+            callers.entry(target).or_default().push(serde_json::json!({
+                "caller_pc": caller, "call_pc": site
+            }));
+        }
+    }
+    for (i, (root, _, inline)) in scopes.iter().take(handlers.len()).enumerate() {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![*root];
+        while let Some(pc) = stack.pop() {
+            if !seen.insert(pc) {
+                continue;
+            }
+            let body = if let Some(arm) = inline.as_ref().filter(|_| pc == *root) {
+                inline_arms.entry(pc).or_default().push(i);
+                arm
+            } else {
+                by_function.entry(pc).or_default().push(i);
+                &observed[&pc]
+            };
+            stack.extend(body.calls.values().copied());
+            for &site in &body.unresolved {
+                by_site.entry(site).or_default().push(i);
+            }
+        }
+    }
+    let reverse = &program["reverse_reachability"];
+    let functions = reverse["functions"].as_object().unwrap();
+    let sites = reverse["unresolved_calls"].as_object().unwrap();
+    assert_eq!(functions.len(), observed.len());
+    assert_eq!(
+        sites.len(),
+        observed.values().map(|f| f.unresolved.len()).sum::<usize>()
+    );
+    for (&pc, body) in observed {
+        let mut expected = serde_json::json!({
+            "callers": callers.entry(pc).or_default(),
+            "handler_indices": by_function.entry(pc).or_default(),
+            "from_entrypoint": from_entry.contains(&pc)
+        });
+        if let Some(arms) = inline_arms.get(&pc) {
+            expected["inline_handler_indices"] = serde_json::json!(arms);
+        }
+        assert_eq!(functions[&pc.to_string()], expected, "function pc {pc}");
+        for site in &body.unresolved {
+            assert_eq!(
+                sites[&site.to_string()],
+                serde_json::json!({
+                    "function_pc": pc,
+                    "handler_indices": by_site.entry(*site).or_default(),
+                    "from_entrypoint": from_entry.contains(&pc)
+                }),
+                "unresolved call pc {site}"
+            );
+        }
+    }
 }
 
 fn explore(out: &Path, args: &[&str]) -> String {
@@ -1030,12 +1110,106 @@ fn stripped_v3_dispatch_exports_both_inline_and_called_handlers() {
         assert_eq!(handlers[1]["target_kind"], "function");
         assert_eq!(handlers[1]["match_block"], 5);
         assert_eq!(handlers[1]["target_pc"], 12);
+        let back = explore(out.path(), &["--function", "12", "--reverse"]);
+        assert!(back.contains("entrypoint (pc 0)  @8"), "{back}");
+        assert!(back.contains("0x0c") && !back.contains("0x00"));
+        assert!(back.contains("dispatcher 0, branch 4, block 5"));
+        let graph = explore(out.path(), &["--function", "12", "--reverse", "--dot"]);
+        assert!(graph.contains("h1 -> f12 [style=dashed") && graph.contains("f0 -> f12"));
+        assert!(!graph.contains("h0"));
+        assert!(explore(out.path(), &["--reverse"]).contains("0 unresolved call sites"));
         assert_eq!(handlers[1]["effects"]["direct"]["by_mnemonic"]["mul64"], 1);
         assert_eq!(
             index["functions"][1]["handler_branch_pcs"],
             serde_json::json!([4])
         );
     }
+}
+
+#[test]
+fn reverse_queries_use_only_the_index_and_stop_at_unresolved_sites() {
+    use solana_sbpf::ebpf;
+    let elf = stripped_v3(&[
+        (ebpf::LD_DW_REG, 0x23, -8, 0),
+        (ebpf::LD_B_REG, 0x26, 0, 0),
+        (ebpf::JEQ32_IMM, 6, 3, 1), // tag 1 selects the arithmetic arm
+        (ebpf::JNE32_IMM, 6, 5, 2),
+        (ebpf::CALL_REG, 5, 0, 0), // tag 2 only
+        (ebpf::JA, 0, 1, 0),
+        (ebpf::ADD64_IMM, 0, 0, 9),
+        (ebpf::CALL_REG, 4, 0, 0), // shared continuation
+        (ebpf::CALL_IMM, 0x10, 0, 1),
+        (ebpf::EXIT, 0, 0, 0),
+        (ebpf::CALL_REG, 2, 0, 0), // shared helper
+        (ebpf::EXIT, 0, 0, 0),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("calls.so");
+    fs::write(&file, elf).unwrap();
+    analyze(&file, dir.path(), false);
+    check_disassembly(dir.path());
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("program.json");
+    let mut saved = read_json(dir.path(), "program.json");
+    fs::write(&path, saved.to_string()).unwrap();
+    let all = explore(&path, &["--reverse"]);
+    assert!(all.contains("3 unresolved call sites"), "{all}");
+    // The two shared sites should sit under one heading, separate from
+    // the call private to the second arm of the same dispatcher.
+    let groups = all.split("\n\n").skip(1).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 2, "{all}");
+    assert!(groups[0].contains("@4 in") && !groups[0].contains("#0 "));
+    assert!(groups[1].contains("@7 in") && groups[1].contains("@10 in"));
+    assert!(groups[1].contains("#0 ") && groups[1].contains("#1 "));
+    let filtered = explore(&path, &["--reverse", "--handler", "0x01"]);
+    assert!(filtered.contains("@7 in") && filtered.contains("@10 in"));
+    assert!(!filtered.contains("@4 in"), "{filtered}");
+    let private = explore(&path, &["--unresolved", "4"]);
+    assert!(explore_error(&path, &["--unresolved", "4", "--code"]).contains("pseudocode.c"));
+    let context = explore(dir.path(), &["--unresolved", "4", "--code"]);
+    assert!(context.starts_with(&private));
+    assert!(context.lines().any(|line| line.starts_with('>')
+        && line.contains("call_indirect(")
+        && line.ends_with("// pc 4")));
+    assert!(private.contains("0x02") && !private.contains("0x01"));
+    assert!(private.contains("--4--> ?"));
+    let shared = explore(&path, &["--unresolved", "10"]);
+    assert!(shared.contains("Reaching handlers (2)") && shared.contains("--8-->"));
+    let graph = explore(&path, &["--reverse", "--unresolved", "10", "--dot"]);
+    assert!(graph.contains("h0 -> f10") && graph.contains("h1 -> f10"));
+    assert_eq!(graph.matches(" -> unresolved_10").count(), 1);
+    assert!(!graph.contains("unresolved_4") && !graph.contains("unresolved_7"));
+    let label = saved["functions"][1]["label"].as_str().unwrap();
+    let function = explore(&path, &["--reverse", "--function", label]);
+    assert!(function.contains("Reaching handlers (2)") && function.contains("@8"));
+    assert!(explore_error(&path, &["--unresolved", "8"]).contains("no unresolved call"));
+    for args in [
+        &["--function", "10", "--unresolved", "10"][..],
+        &["--reverse", "--depth", "0"],
+        &["--reverse", "--search", "test"],
+        &["--unresolved", "4", "--search", "test"],
+    ] {
+        assert!(explore_error(&path, args).contains("cannot be used with"));
+    }
+    // Early v1 indexes did not have a reverse map. Forward data alone must
+    // give exactly the same answers, even for partially overlapping arms.
+    let mut legacy = saved.clone();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("reverse_reachability");
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(explore(&path, &["--reverse"]), all);
+    assert_eq!(explore(&path, &["--unresolved", "4"]), private);
+    assert_eq!(explore(&path, &["--unresolved", "10", "--dot"]), graph);
+    assert_eq!(explore(&path, &["--reverse", "--function", "10"]), function);
+    saved["reverse_reachability"]["unresolved_calls"]["4"]["handler_indices"] =
+        serde_json::json!([0, 1]);
+    fs::write(&path, saved.to_string()).unwrap();
+    assert!(explore_error(&path, &["--unresolved", "4"]).contains("does not match"));
+    legacy["functions"][0]["unresolved_call_pcs"] = serde_json::json!([4, 7, 8]);
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert!(explore_error(&path, &["--reverse"]).contains("duplicate call site"));
 }
 
 #[test]

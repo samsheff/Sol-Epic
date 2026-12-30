@@ -76,12 +76,14 @@ cargo run --release -- decompile --bytecodes-file ./program.so --out-dir ./out
 
 ### [`explore`](cli/explore.md)
 
-Start at the dispatcher, select a handler or search every function. The tool
-prints a tree, selected code, search hits or Graphviz DOT to standard output.
+Start at the dispatcher, select a handler, search every function or trace
+a call back to the handlers that can reach it. The tool prints results or
+Graphviz DOT to standard output.
 
 ```sh
 cargo run --release -- explore ./out
 cargo run --release -- explore ./out --handler '#0' --depth 1
+cargo run --release -- explore ./out --reverse
 cargo run --release -- explore ./out --search sol_invoke --dot > invokes.dot
 ```
 

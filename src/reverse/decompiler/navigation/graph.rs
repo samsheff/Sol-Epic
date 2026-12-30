@@ -1,6 +1,8 @@
 //! Read a program index without deserializing either IR or loading the ELF.
 
-use super::{Body, Function, Handler, HandlerTarget, Program, VERSION};
+mod backtrace;
+
+use super::{Body, Function, Handler, HandlerTarget, Program, ReverseReachability, VERSION};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -9,7 +11,8 @@ use std::{
 
 pub struct Graph<'a> {
     pub program: &'a Program,
-    functions: BTreeMap<usize, &'a Function>,
+    pub(super) functions: BTreeMap<usize, &'a Function>,
+    pub reverse: ReverseReachability,
 }
 
 #[derive(Clone, Copy)]
@@ -19,11 +22,11 @@ pub struct Root<'a> {
 }
 
 impl<'a> Root<'a> {
-    fn function(pc: usize) -> Self {
+    pub(super) fn function(pc: usize) -> Self {
         Self { pc, handler: None }
     }
 
-    fn handler(h: &'a Handler) -> Self {
+    pub(super) fn handler(h: &'a Handler) -> Self {
         let pc = if h.inline.is_some() {
             h.dispatcher_pc
         } else {
@@ -38,7 +41,7 @@ impl<'a> Root<'a> {
 
 pub struct Walk<'a> {
     pub root: Root<'a>,
-    order: Vec<usize>,
+    pub(super) order: Vec<usize>,
     limit: usize,
     // One shortest path, with the actual call PC at each step.
     parent: BTreeMap<usize, (usize, usize)>,
@@ -53,15 +56,22 @@ struct SearchPaths<'a> {
 }
 
 impl Walk<'_> {
-    fn path(&self, graph: &Graph<'_>, mut pc: usize) -> String {
-        let mut path = Vec::new();
+    fn steps(&self, mut pc: usize) -> Vec<(usize, usize)> {
+        let mut steps = Vec::new();
         while let Some(&(from, site)) = self.parent.get(&pc) {
-            path.push(format!(" --{site}--> {}", graph.functions[&pc].label));
+            steps.push((site, pc));
             pc = from;
         }
-        path.push(graph.title(self.root));
-        path.reverse();
-        path.concat()
+        steps.reverse();
+        steps
+    }
+
+    fn path(&self, graph: &Graph<'_>, pc: usize) -> String {
+        let mut path = graph.title(self.root);
+        for (site, to) in self.steps(pc) {
+            write!(path, " --{site}--> {}", graph.functions[&to].label).unwrap();
+        }
+        path
     }
 }
 
@@ -128,7 +138,19 @@ impl<'a> Graph<'a> {
                 );
             }
         }
-        Ok(Self { program, functions })
+        let mut graph = Self {
+            program,
+            functions,
+            reverse: ReverseReachability::default(),
+        };
+        graph.reverse = ReverseReachability::build(&graph)?;
+        if let Some(saved) = &program.reverse_reachability {
+            ensure!(
+                saved == &graph.reverse,
+                "reverse_reachability does not match the forward call graph. Regenerate program.json with decompile"
+            );
+        }
+        Ok(graph)
     }
 
     pub fn dispatcher(&self) -> Result<Root<'a>> {
@@ -143,21 +165,25 @@ impl<'a> Graph<'a> {
         Ok(Root::function(pc))
     }
 
+    fn handler(&self, key: &str) -> Result<(usize, &'a Handler)> {
+        let mut matches = self.program.handlers.iter().enumerate().filter(|(i, h)| {
+            h.name.eq_ignore_ascii_case(key)
+                || h.discriminator.eq_ignore_ascii_case(key)
+                || key == format!("#{i}")
+        });
+        let found = matches
+            .next()
+            .with_context(|| format!("no handler matching {key:?}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous handler {key:?}, use its #index from the overview"
+        );
+        Ok(found)
+    }
+
     pub fn root(&self, handler: Option<&str>, function: Option<&str>) -> Result<Root<'a>> {
         if let Some(key) = handler {
-            let mut matches = self.program.handlers.iter().enumerate().filter(|(i, h)| {
-                h.name.eq_ignore_ascii_case(key)
-                    || h.discriminator.eq_ignore_ascii_case(key)
-                    || key == format!("#{i}")
-            });
-            let (_, h) = matches
-                .next()
-                .with_context(|| format!("no handler matching {key:?}"))?;
-            ensure!(
-                matches.next().is_none(),
-                "ambiguous handler {key:?}, use its #index from the overview"
-            );
-            return Ok(Root::handler(h));
+            return Ok(Root::handler(self.handler(key)?.1));
         }
         if let Some(key) = function {
             if let Ok(pc) = key.parse::<usize>() {
@@ -375,7 +401,6 @@ impl<'a> Graph<'a> {
         let matches = |s: &str| s.to_lowercase().contains(&needle);
         let mut out = String::new();
         let mut found = BTreeMap::new();
-        let mut routes = BTreeMap::<usize, Vec<&str>>::new();
         // A global search includes disconnected functions. Show which handlers
         // lead to each helper, without ascribing all of a dispatcher's code
         // to every inline handler in it.
@@ -393,11 +418,6 @@ impl<'a> Graph<'a> {
                         body.first_line
                     )
                     .unwrap();
-                }
-                for pc in self.walk(root, usize::MAX).order {
-                    if h.inline.is_none() || pc != root.pc {
-                        routes.entry(pc).or_default().push(&h.name);
-                    }
                 }
             }
         }
@@ -427,8 +447,13 @@ impl<'a> Graph<'a> {
             if alias && name != &self.functions[&node.pc].label {
                 write!(out, " ({})", name.escape_default()).unwrap();
             }
-            if let Some(handlers) = routes.get(&node.pc) {
-                write!(out, "  via {}", handlers.join(", ").escape_default()).unwrap();
+            let handlers = &self.reverse.functions[&node.pc].handler_indices;
+            if walk.is_none() && !handlers.is_empty() {
+                let names = handlers
+                    .iter()
+                    .map(|&i| self.program.handlers[i].name.as_str())
+                    .collect::<Vec<_>>();
+                write!(out, "  via {}", names.join(", ").escape_default()).unwrap();
             }
             writeln!(
                 out,
@@ -484,10 +509,37 @@ impl<'a> Graph<'a> {
         self.render_dot(walk, None)
     }
 
+    fn dot_node(&self, out: &mut String, node: Root<'_>, id: &str, hit: Option<&usize>) {
+        let body = self.body(node);
+        let color = if hit.is_some() {
+            "#b45309"
+        } else if node.handler.is_some() {
+            "#0f766e"
+        } else if node.pc == self.program.entrypoint_pc {
+            "#2563eb"
+        } else {
+            "#64748b"
+        };
+        let mut label = self.title(node);
+        if !body.syscalls.is_empty() {
+            label.push('\n');
+            label.push_str(&body.syscalls.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+        if let Some(line) = hit {
+            write!(label, "\npseudocode.c:{line}").unwrap();
+        }
+        writeln!(
+            out,
+            "  {id} [label={}, color=\"{color}\", tooltip=\"pseudocode.c:{}-{}\"];",
+            quote(&label),
+            body.first_line,
+            body.last_line
+        )
+        .unwrap();
+    }
+
     fn render_dot(&self, walk: Option<&Walk<'a>>, filter: Option<&SearchPaths<'_>>) -> String {
-        let mut out = String::from(
-            "digraph program {\n  rankdir=LR;\n  node [shape=box, fontname=\"Helvetica\"];\n",
-        );
+        let mut out = String::from(DOT_HEADER);
         if let Some(filter) = filter {
             writeln!(
                 out,
@@ -502,31 +554,7 @@ impl<'a> Graph<'a> {
                 return;
             }
             let hit = filter.and_then(|f| f.hits.get(&node.pc));
-            let color = if hit.is_some() {
-                "#b45309"
-            } else if node.handler.is_some() {
-                "#0f766e"
-            } else if node.pc == self.program.entrypoint_pc {
-                "#2563eb"
-            } else {
-                "#64748b"
-            };
-            let mut label = self.title(node);
-            if !body.syscalls.is_empty() {
-                label.push('\n');
-                label.push_str(&body.syscalls.keys().cloned().collect::<Vec<_>>().join(", "));
-            }
-            if let Some(line) = hit {
-                write!(label, "\npseudocode.c:{line}").unwrap();
-            }
-            writeln!(
-                out,
-                "  {id} [label={}, color=\"{color}\", tooltip=\"pseudocode.c:{}-{}\"];",
-                quote(&label),
-                body.first_line,
-                body.last_line
-            )
-            .unwrap();
+            self.dot_node(&mut out, node, id, hit);
             if walk.is_some_and(|w| depth >= w.limit) {
                 return;
             }
@@ -590,6 +618,9 @@ impl<'a> Graph<'a> {
         out
     }
 }
+
+const DOT_HEADER: &str =
+    "digraph program {\n  rankdir=LR;\n  node [shape=box, fontname=\"Helvetica\"];\n";
 
 fn quote(s: &str) -> String {
     let clean = s

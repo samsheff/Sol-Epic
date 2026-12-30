@@ -3,7 +3,8 @@
 Use `explore` to answer one question at a time. Start with the list of
 handlers, inspect one implementation, then follow calls only as far as
 needed. It reads the output of [`decompile`](decompile.md) locally. You can
-copy just `program.json` and `pseudocode.c` to another machine.
+copy just `program.json` and `pseudocode.c` to another machine. If you
+already have a function or call PC, [trace it back to its handlers](#trace-a-pc-back-to-its-handlers).
 
 ## Start with the dispatcher
 
@@ -118,6 +119,9 @@ can prevent execution, and an unresolved call can hide more code.
 | A selector or `--depth N` | Show a tree. With a selector alone, follow one level of calls. |
 | `--code` | Extract the root alone. Add `--depth N` to include helpers once each, in breadth-first order. |
 | `--search TEXT` | Search all functions, including disconnected ones, and name handlers that can reach a matching helper. With a selector or depth, show a shortest call path to each matching body in scope. |
+| `--reverse --function PC` | List direct callers and the handlers that reach the function. Also accepts a symbol or label. Use `--reverse --dispatcher` for a single dispatcher. |
+| `--reverse` | List every unresolved call site and the handlers that reach it. Add `--handler KEY` to filter the sites. |
+| `--unresolved PC` | Trace one unresolved call back to its handlers. Add `--code` for a numbered excerpt. |
 | `--dot` | Export the entire graph. With a selector or depth, export only the selected call neighborhood. |
 | `--search TEXT --dot` | Keep one shortest resolved call path per matching body. Start at the entrypoint unless a selector is given. |
 
@@ -132,6 +136,73 @@ references for later visits. `@7119` marks the call site, while
 output. An unknown or ambiguous selector, empty search result, unreadable
 index or mismatched pseudocode returns a nonzero status. An ambiguous name
 can be resolved with a handler index or function PC.
+
+## Trace a PC back to its handlers
+
+A function PC names the **start of a function**. A call PC names an
+**instruction inside a function**. These can be the same number when
+the function starts with a call. The selector chooses which question to ask.
+
+The earlier search found the checked transfer request in function 19730.
+To see all the handlers that can reach it, start there.
+
+```sh
+"$app" explore "$dir" --function 19730 --reverse
+```
+
+```text
+function_19730 (pc 19730)  [pseudocode.c:17617-17856]
+Direct call sites (1)
+  function_7927 (pc 7927)  @8162
+
+Reaching handlers (1)
+  #5  send_tokens 0x34dfb1eb87ab4960  [dispatcher 4474, branch 4527, block 4610]
+    send_tokens_7042 --7119--> function_7927 --8162--> function_19730
+
+Entrypoint path
+    entrypoint --8496--> dispatch_4474 --4617--> send_tokens_7042 --7119--> function_7927
+      --8162--> function_19730
+```
+
+The only direct caller is function 7927, at instruction 8162. Only
+`send_tokens` reaches that caller in this example. Try the same query on
+function 25657, which contains the shared invocation syscall. It also has
+one direct caller, yet **six handlers** reach it. The index keeps each
+distinct tag even if several tags share an implementation.
+
+To review calls whose destination is unknown, list the sites, narrow the
+list to a handler, then inspect an instruction.
+
+```sh
+"$app" explore "$dir" --reverse
+"$app" explore "$dir" --reverse --handler send_tokens
+"$app" explore "$dir" --unresolved 7066 --code
+"$app" explore "$dir" --unresolved 29242 --dot > shared.dot
+```
+
+Site 7066 is directly in `send_tokens`. The path ends with
+`send_tokens_7042 --7066--> ?`. Site 29242 is in function 29210 and
+has paths from seven handlers. The list groups sites with the same
+handlers and entrypoint reachability. Groups reached by a single handler
+appear first. A filtered list still names all handlers that share each
+site. A filtered graph draws just the selected handler's paths.
+
+- For each reaching handler, the output shows one shortest path of
+  resolved calls. A handler can start at the function itself. An inline
+  handler starts at its selected blocks, including shared continuations.
+  A dispatcher that contains an inline arm is listed separately from
+  functions reached by the arm.
+- The entrypoint path is computed independently. It may pass through
+  parsing or framework code. With no recognized handlers it can still
+  lead to the selected site. A missing static path leaves open the
+  possibility of an indirect call at runtime.
+- Add `--dot` to a reverse query to draw its paths. Solid edges carry the
+  call PC, dashed edges identify handler implementations, and dotted
+  edges end at unknown destinations. A site without any known path
+  stays attached to its containing function.
+- Reverse queries cover all call depths. Use `--depth` or `--search` on a
+  forward query. Only `--unresolved PC --code` needs the pseudocode file
+  to display the call in context.
 
 ## Draw a smaller graph
 
@@ -172,7 +243,7 @@ callees without recursively duplicating subtrees.
 
 | Record | Fields |
 | --- | --- |
-| Program | `entrypoint_pc`, `sbpf_version`, `text_vm_address`, `handlers`, `functions`, `pseudocode_sha256` |
+| Program | `entrypoint_pc`, `sbpf_version`, `text_vm_address`, `handlers`, `functions`, `reverse_reachability`, `pseudocode_sha256` |
 | Handler | `name`, `discriminator` in wire order, `dispatcher_pc`, `branch_pc`, `match_block`, `target_kind`, `target_pc`, `basis`, `confidence` |
 | Function | `pc`, original `name`, pseudocode `label` and the body fields below |
 | Body | Inclusive, one-based `first_line` and `last_line`, direct `calls` with `pc` and `target_pc`, `unresolved_call_pcs` and a `syscalls` histogram |
@@ -195,3 +266,33 @@ verify the SHA-256 of the exact bytes of `pseudocode.c` before using its line
 ranges. Regenerate both files together if they differ. Use the
 [semantic IR and function summaries](decompile.md#follow-a-handler) for
 instruction evidence, handler confidence and reachable effect counts.
+
+### Look up a PC in JSON
+
+`reverse_reachability` contains two objects keyed by decimal slot PC.
+The keys are strings in JSON. `handler_indices` are zero-based positions
+in this file's `handlers` array, matching the overview's `#N` selectors.
+
+| Lookup | Result |
+| --- | --- |
+| `.reverse_reachability.functions["19730"]` | All direct `callers` with `caller_pc` and `call_pc`, transitive `handler_indices`, and `from_entrypoint`. A dispatcher may also have `inline_handler_indices` for arms it contains. |
+| `.reverse_reachability.unresolved_calls["7066"]` | Owning `function_pc`, `handler_indices` for this instruction, and `from_entrypoint`. There is no inferred destination. |
+
+Look up a function, then expand the handler references for a call site.
+
+```sh
+jq '.reverse_reachability.functions["19730"]' "$dir/program.json"
+
+jq --arg pc 7066 '
+  . as $p | .reverse_reachability.unresolved_calls[$pc]
+  | . + {handlers: [.handler_indices[] as $i | $p.handlers[$i]
+        | {name, discriminator, dispatcher_pc, branch_pc, target_pc}]}
+' "$dir/program.json"
+```
+
+An empty handler array means no known handler path. A missing key means
+that PC is absent from that map. For inline arms, query the site itself,
+since a dispatcher can also contain other arms and unrelated calls.
+Earlier version 1 indexes lack `reverse_reachability`. The CLI derives it
+from their forward edges in memory. Run `decompile` again to save it for
+direct JSON queries.

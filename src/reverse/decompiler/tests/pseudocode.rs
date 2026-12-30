@@ -165,6 +165,110 @@ fn recursion_is_an_edge_and_search_uses_one_shortest_path() {
         .is_err());
     assert!(!graph.dot(Some(&root_only)).contains(" -> "));
     assert!(graph.code("unrelated", &walk).is_err());
+    let reverse = graph.reverse_function(5, false);
+    assert!(reverse.contains("Direct call sites (2)"));
+    assert!(reverse.contains("entrypoint --1-->") && !reverse.contains("--3-->"));
+    let dot = graph.reverse_function(5, true);
+    assert!(dot.contains("f0 -> f5") && !dot.contains("f3"), "{dot}");
+}
+
+#[test]
+fn reverse_paths_separate_inline_arms_and_share_their_continuation() {
+    let (mut program, _) = listing(
+        "ldxdw r3, [r2-8]
+         ldxb r6, [r2+0]
+         jeq r6, 1, arithmetic
+         jne r6, 2, end
+         callx r5
+         ja cleanup
+         arithmetic:
+         add64 r0, 9
+         cleanup:
+         callx r4
+         call function_cleanup
+         end:
+         exit
+         function_cleanup:
+         call function_shared
+         call function_shared
+         exit
+         function_shared:
+         callx r2
+         call function_cleanup
+         exit",
+        SBPFVersion::V0,
+    );
+    let graph = Graph::new(&program).unwrap();
+    let functions = &graph.reverse.functions;
+    assert_eq!(functions[&0].inline_handler_indices, [0, 1]);
+    assert!(functions[&0].handler_indices.is_empty());
+    assert_eq!(functions[&10].handler_indices, [0, 1]);
+    assert_eq!(functions[&13].handler_indices, [0, 1]);
+    // The two calls to the same helper are different incoming instructions.
+    assert_eq!(functions[&13].callers.len(), 2);
+    assert_eq!(functions[&13].callers[0].call_pc, 10);
+    assert_eq!(functions[&13].callers[1].call_pc, 11);
+    let sites = &graph.reverse.unresolved_calls;
+    assert_eq!(sites[&4].handler_indices, [1]);
+    assert_eq!(sites[&7].handler_indices, [0, 1]);
+    assert_eq!(sites[&13].handler_indices, [0, 1]);
+    assert_eq!(sites[&13].function_pc, 13);
+    let private = graph.unresolved_site(4, true, None).unwrap();
+    assert!(private.contains("h1 -> unresolved_4") && !private.contains("h0"));
+    let shared = graph.unresolved_site(7, true, None).unwrap();
+    assert!(shared.contains("h0 -> unresolved_7") && shared.contains("h1 -> unresolved_7"));
+    let paths = graph.unresolved_site(13, true, None).unwrap();
+    assert!(paths.contains("h0 -> f10") && paths.contains("h1 -> f10"));
+    assert_eq!(paths.matches("f10 -> f13").count(), 1);
+    assert!(!paths.contains("f13 -> f10"));
+    assert!(paths.contains("f13 -> unresolved_13 [style=dotted]"));
+    let filtered = graph.unresolved_list(Some("#0"), true).unwrap();
+    assert!(filtered.contains("unresolved_7") && filtered.contains("unresolved_13"));
+    assert!(!filtered.contains("unresolved_4") && !filtered.contains("h1"));
+    let inline = program.handlers[0].inline.as_mut().unwrap();
+    inline.unresolved_call_pcs.push(13);
+    assert!(Graph::new(&program).is_err());
+}
+
+#[test]
+fn reverse_paths_keep_distinct_tags_for_the_same_implementation() {
+    let (mut program, _) = listing(
+        "ldxdw r3, [r2-8]
+         ldxb r6, [r2+0]
+         jeq r6, 1, first
+         jne r6, 2, end
+         call function_second
+         exit
+         first:
+         call function_first
+         end:
+         exit
+         function_first:
+         callx r4
+         exit
+         function_second:
+         mov64 r0, 1
+         exit",
+        SBPFVersion::V0,
+    );
+    assert_eq!(program.handlers.len(), 2);
+    let target = program.handlers[0].target_pc;
+    assert_eq!(target, 8);
+    program.handlers[1].target_pc = target;
+    program.handlers[1].name = program.handlers[0].name.clone();
+    program.functions[0].body.calls[0].target_pc = target;
+    let graph = Graph::new(&program).unwrap();
+    assert!(graph.root(Some(&program.handlers[0].name), None).is_err());
+    assert_eq!(graph.reverse.functions[&target].handler_indices, [0, 1]);
+    assert_eq!(graph.reverse.unresolved_calls[&8].handler_indices, [0, 1]);
+    let trace = graph.unresolved_site(8, false, None).unwrap();
+    assert!(trace.contains("#0") && trace.contains("#1"));
+    assert!(trace.contains("0x01") && trace.contains("0x02"));
+    assert!(trace.contains("--8--> ?"));
+    let dot = graph.reverse_function(target, true);
+    assert!(dot.contains("h0 -> f8") && dot.contains("h1 -> f8"));
+    assert!(!graph.reverse.functions[&10].from_entrypoint);
+    assert!(graph.reverse.functions[&10].handler_indices.is_empty());
 }
 
 #[test]
