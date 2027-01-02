@@ -549,7 +549,7 @@ fn lift_instruction(
     }
 }
 
-fn decode_operation(
+pub(crate) fn decode_operation(
     instruction: &Insn,
     version: SBPFVersion,
     functions: &BTreeMap<u32, (usize, String)>,

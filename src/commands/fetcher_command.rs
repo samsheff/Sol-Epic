@@ -1,9 +1,8 @@
-use crate::fetcher::fetch_bytecode_to;
-use crate::fetcher::MAINNET_RPC;
+use crate::fetcher::{account_info, fetch_bytecode_to, MAINNET_RPC};
+use crate::solana_rpc::SolanaRpc;
 use anyhow::Result;
 use log::{debug, error};
-use reqwest::Client;
-use serde_json::json;
+use solana_address::Address;
 use std::path::Path;
 
 /// Represents possible validation errors when preparing to fetch a program's bytecode.
@@ -26,6 +25,9 @@ enum FetchPrecheckError {
     /// The account exists but is not marked as executable.
     #[error("Program ID '{0}' exists but is not executable.")]
     ProgramNotExecutable(String),
+
+    #[error("Failed to read program metadata: {0:#}")]
+    Rpc(#[from] anyhow::Error),
 }
 
 /// Validates all necessary preconditions before attempting to fetch a Solana program's bytecode.
@@ -51,38 +53,20 @@ async fn checks_before_fetch(
         debug!("Output directory '{}' created successfully.", out_dir);
     }
 
-    let client = Client::new();
-
-    let request_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getAccountInfo",
-        "params": [
-            program_id,
-            { "encoding": "jsonParsed" }
-        ]
-    });
-
-    let res = client
-        .post(rpc_url)
-        .json(&request_body)
-        .send()
-        .await
+    program_id
+        .parse::<Address>()
         .map_err(|_| FetchPrecheckError::ProgramAccountNotFound(program_id.to_string()))?;
-
-    let res_json: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|_| FetchPrecheckError::ProgramAccountNotFound(program_id.to_string()))?;
-
-    let account = &res_json["result"]["value"];
+    let client = SolanaRpc::new(rpc_url)?;
+    let account = account_info(&client, program_id, true).await?;
     if account.is_null() {
         return Err(FetchPrecheckError::ProgramAccountNotFound(
             program_id.to_string(),
         ));
     }
 
-    let executable = account["executable"].as_bool().unwrap_or(false);
+    let executable = account["executable"]
+        .as_bool()
+        .ok_or_else(|| anyhow::anyhow!("missing executable flag in getAccountInfo response"))?;
     if !executable {
         return Err(FetchPrecheckError::ProgramNotExecutable(
             program_id.to_string(),
@@ -119,6 +103,7 @@ pub async fn run(
 
     match checks_before_fetch(&out_dir, &program_id, &rpc_url_unwrapped).await {
         Ok(_) => {} // continue
+        Err(FetchPrecheckError::Rpc(error)) => return Err(error),
         Err(FetchPrecheckError::OutputDirCreationFailed(dir)) => {
             return Err(anyhow::anyhow!(
                 "Failed to create output directory '{}'",
@@ -144,6 +129,49 @@ pub async fn run(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn rate_limits_and_provider_errors_are_distinct_from_a_missing_account() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app = Router::new().route("/", post(move |Json(body): Json<Value>| {
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(body["method"], "getAccountInfo");
+                assert_eq!(body["params"][1]["dataSlice"]["length"], 0);
+                let reply = match n {
+                    0 => return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response(),
+                    1 => json!({"jsonrpc":"2.0", "id":1, "result":{"value":{"executable":true}}}),
+                    2 => json!({"jsonrpc":"2.0", "id":1, "error":{"code":-32005, "message":"node unhealthy"}}),
+                    _ => json!({"jsonrpc":"2.0", "id":1, "result":{"value":null}}),
+                };
+                Json(reply).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = solana_sdk_ids::system_program::ID.to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let check = || checks_before_fetch(dir.path().to_str().unwrap(), &key, &url);
+        check().await.unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let error = check().await.unwrap_err();
+        assert!(matches!(error, FetchPrecheckError::Rpc(_)));
+        assert!(error.to_string().contains("node unhealthy"));
+        assert!(matches!(
+            check().await,
+            Err(FetchPrecheckError::ProgramAccountNotFound(_))
+        ));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn test_check_program_id_missing_on_chain() {

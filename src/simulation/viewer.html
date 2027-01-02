@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sol-Azy · Execution trace</title>
+<style>
+:root {
+  color-scheme: dark;
+  --surface:#141a22; --bg:#0e131a; --rule:#2a333f; --dim:#a0afc1;
+  --fg:#ecf0f7; --mint:#62dfbd; --active:#16332f; --gold:#f9c881;
+  --bad:#ff9b8a; --blue:#94c6ff;
+  --code:ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* { box-sizing:border-box }
+body { margin:0; font:14px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--fg) }
+h1,h2,h3,p,pre { margin:0 }
+button,input,select { font:inherit; color:inherit; border:1px solid var(--rule); background:var(--surface); border-radius:6px; padding:6px 10px; max-width:100% }
+button,select,input[type=range] { cursor:pointer }
+button:hover:not(:disabled),select:hover { border-color:#63768c; background:#212d3b }
+button:disabled { opacity:.38; cursor:default }
+:focus-visible { outline:2px solid var(--blue); outline-offset:1px }
+button.chosen { color:var(--mint); background:var(--active); border-color:#2d7264 }
+button.small { font-size:12px; padding:4px 8px }
+.mono,code,pre { font:13px/1.6 var(--code); font-variant-ligatures:none; overflow-wrap:anywhere; unicode-bidi:plaintext }
+pre { white-space:pre-wrap }
+.dim,small { color:var(--dim) }
+.bad { color:var(--bad) }
+.ok { color:var(--mint) }
+.gold { color:var(--gold) }
+.row { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+.grow { flex:1 }
+header { display:flex; flex-wrap:wrap; align-items:center; gap:12px 24px; padding:15px 20px; border-bottom:1px solid var(--rule) }
+h1 { font-size:17px; letter-spacing:-.35px; font-weight:600 }
+h1 b { color:var(--mint); font-size:19px; margin-right:14px; letter-spacing:-.6px }
+h2 { font-size:14px; font-weight:630 }
+h3 { font-size:11px; font-weight:650; color:var(--dim); letter-spacing:1px; text-transform:uppercase; margin-bottom:6px }
+#status { padding:3px 9px; border-radius:5px; font-size:13px; font-weight:650; background:var(--active) }
+#status.bad { background:#402524 }
+#stats { margin-left:auto; gap:18px; font-size:13px; font-variant-numeric:tabular-nums }
+#stats span { color:var(--dim); margin-right:6px }
+#notice:empty { display:none }
+#notice { padding:11px 20px; background:#242128; border-bottom:1px solid var(--rule); overflow-wrap:anywhere }
+#notice button { margin-left:8px }
+#notice summary { cursor:pointer }
+.layout { display:grid; grid-template-columns: minmax(235px,20%) minmax(0,1fr) minmax(316px,26%); min-height:640px; flex:1; overflow:hidden }
+#app { display:flex; flex-direction:column; min-height:100vh }
+.panel { background:var(--surface); min-width:0 }
+nav { border-right:1px solid var(--rule) }
+nav h2,.tools,.tabs { min-height:56px; padding:12px 16px; border-bottom:1px solid var(--rule) }
+nav h2 { display:flex; align-items:center; justify-content:space-between }
+nav h2 span { color:var(--dim); font-weight:400; font-size:12px }
+#calls { padding:5px 0 20px }
+#calls button { width:100%; display:block; font-size:13px; text-align:left; border:none; border-radius:0; border-left:3px solid transparent; padding:9px 12px }
+#calls .chosen { border-left-color:var(--mint) }
+#calls .title { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:550 }
+#calls .meta { display:flex; align-items:center; justify-content:space-between; font:11px/1.6 var(--code); color:var(--dim); margin-top:3px }
+#calls .meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#calls .meta span:last-child { flex:none; margin-left:5px }
+main { min-width:0 }
+.tools { gap:6px; background:var(--surface); font-size:13px }
+.tools button { min-width:31px }
+.tools input[type=number] { width:88px; font-family:var(--code) }
+#frameFilter { width:113px }
+#position { margin-left:auto; color:var(--dim); font-family:var(--code); font-size:12px }
+#track { padding:8px 20px; border-bottom:1px solid var(--rule) }
+#slider { width:100%; padding:0; height:16px; accent-color:var(--mint); margin:0; display:block }
+#track p { font-size:12px; color:var(--dim); margin-top:6px }
+#code { padding:18px 20px 30px; min-width:0; overflow-wrap:anywhere }
+#code h2 { font-size:18px; letter-spacing:-.3px }
+#code .kind { color:var(--gold); font-size:12px; letter-spacing:.6px; text-transform:uppercase }
+#code .summary { font-size:13px; color:var(--dim); margin:4px 0 15px }
+#code .section { margin-top:16px }
+#code .section > * + * { margin-top:5px }
+#code .address { color:var(--blue) }
+#listing { overflow:auto; border:1px solid var(--rule); border-radius:7px; padding:7px 0; background:#101720; margin-bottom:12px }
+#listing > div { min-width:100%; width:max-content; display:flex; line-height:1.75; color:#b9c6d4; padding-right:14px; white-space:pre }
+#listing .executing { color:var(--mint); background:#14322e; font-weight:600 }
+#listing span { color:#798ca2; min-width:76px; text-align:right; padding-right:17px; user-select:none; background:inherit; position:sticky; left:0 }
+#listing .executing span { color:var(--mint) }
+#code .evidence { padding:12px 14px; border:1px solid var(--rule); border-radius:7px; background:var(--surface) }
+#code .test { font:600 16px/1.5 var(--code); color:var(--mint) }
+#code .replay { color:var(--dim); font-size:12px }
+aside { border-left:1px solid var(--rule) }
+.tabs { display:flex; justify-content:space-around; gap:4px; padding:10px }
+.tabs button { font-size:12px; font-weight:550; padding:5px 7px; flex:1 }
+#info { padding:14px 16px 30px; overflow-wrap:anywhere }
+#info .block { padding:12px 0; border-bottom:1px solid var(--rule) }
+#info .block:first-child { padding-top:0 }
+#info pre { color:#c9d7e9; margin-top:5px; font-size:12px }
+#info code { font-size:12px }
+#info .line { display:flex; justify-content:space-between; gap:5px }
+#info .reg { padding:5px 0; font:13px/1.6 var(--code) }
+#info .logs { color:#c6d6e6; font-size:12px; border-bottom:1px solid var(--rule); padding:6px 0 }
+#info .logs.current { color:var(--mint) }
+#info .logs.error { color:var(--bad) }
+#info summary { cursor:pointer; color:var(--blue); margin-top:5px }
+#info button { margin-top:6px }
+.empty { padding:22px 16px; color:var(--dim) }
+[hidden] { display:none !important }
+@media (min-width:1061px) and (min-height:680px) {
+  #app { height:100dvh }
+  .layout { min-height:0 }
+  .panel,main { display:flex; flex-direction:column; overflow:hidden }
+  #calls,#code,#info { overflow-y:auto; flex:1; min-height:0; scrollbar-width:thin }
+  #notice { max-height:22vh; overflow:auto }
+}
+@media (max-width:1060px) {
+  .layout { grid-template-columns:250px minmax(0,1fr); overflow:visible }
+  aside { grid-column:1/-1; border:solid var(--rule); border-width:1px 0 }
+  #calls { max-height:680px; overflow:auto }
+}
+@media (max-width:720px) {
+  header { gap:10px; padding:12px }
+  #stats { gap:4px 14px; margin-left:0 }
+  .layout { display:flex; flex-direction:column }
+  nav h2 { min-height:40px }
+  #calls { max-height:185px; border-bottom:1px solid var(--rule) }
+  .tools,#code,#track { padding-left:12px; padding-right:12px }
+  #listing span { min-width:60px; padding-right:9px }
+}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+  <h1><b>Sol-Azy</b>Execution trace</h1><span id="status"></span>
+  <div id="stats" class="row"></div>
+</header>
+<div id="notice"></div>
+<div class="layout">
+  <nav class="panel" aria-label="Invocation tree">
+    <h2>Invocations <span id="count"></span></h2>
+    <div id="calls"></div>
+  </nav>
+  <main>
+    <div class="tools row">
+      <button id="prev" title="Previous event (left arrow)" aria-label="Previous event">←</button>
+      <button id="next" title="Next event (right arrow)" aria-label="Next event">→</button>
+      <select id="frameFilter" aria-label="Invocation"><option value="">All frames</option></select>
+      <select id="filter" aria-label="Event type"><option value="">All events</option></select>
+      <select id="jumpType" aria-label="Jump by">
+        <option value="step">Step</option>
+        <option value="pc">PC</option>
+        <option value="line">C line</option>
+      </select>
+      <input type="number" id="jump" min="0" step="1" placeholder="Go to" aria-label="Go to global step, press Enter">
+      <span id="position"></span>
+    </div>
+    <div id="track">
+      <input type="range" id="slider" min="0" max="0" value="0" aria-label="Trace event">
+      <p id="bounds"></p>
+    </div>
+    <div id="code"></div>
+  </main>
+  <aside class="panel">
+    <div class="tabs">
+      <button data-tab="Frame">Frame</button>
+      <button data-tab="Registers">Registers</button>
+      <button data-tab="Changes">Changes</button>
+      <button data-tab="Logs">Logs</button>
+    </div>
+    <div id="info"></div>
+  </aside>
+</div>
+</div>
+<script type="application/json" id="report"><!--REPORT--></script>
+<script>
+'use strict';
+// Treat all program text as data, including logs and decompiler output.
+const $ = id => document.getElementById(id);
+const data = JSON.parse($('report').textContent, (_, v, context) =>
+  typeof v === 'number' && Number.isInteger(v) && !Number.isSafeInteger(v)
+    ? (context?.source ?? 'See trace.json for exact integer') : v);
+$('report').remove();
+const trace = data.trace, failure = trace.failure;
+const frames = trace.frames || [], events = trace.steps || [], changes = trace.accountChanges || [];
+const byFrame = new Map(frames.map(f => [f.id, f]));
+const byStep = new Map(events.map((e, i) => [e.step, i]));
+const first = new Map(), perPc = new Map(), buttons = new Map();
+const siteKey = e => e.frame + '/' + e.pc;
+events.forEach((e,i) => {
+  if (!first.has(e.frame)) first.set(e.frame, i);
+  if (!perPc.has(siteKey(e))) perPc.set(siteKey(e), []);
+  perPc.get(siteKey(e)).push(i);
+});
+const stats = $('stats'), info = $('info'), code = $('code'), tree = $('calls');
+const filter = $('filter'), slider = $('slider'), jump = $('jump');
+const frameFilter = $('frameFilter'), jumpType = $('jumpType');
+let selected, current, tab = 'Frame', cursor = 0, visible = [];
+const num = n => n == null ? '—' : (typeof n === 'number' ? n.toLocaleString('en-US') : n);
+const short = s => s ? s.slice(0,6) + '…' + s.slice(-5) : '';
+const label = f => f.instructionLog || f.decoded?.parsed?.type ||
+  (f.handlers?.length ? '~' + f.handlers[0].name : short(f.programId));
+const format = value => JSON.stringify(value, null, 2);
+function add(parent, tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  parent.appendChild(node);
+  return node;
+}
+function button(parent, label, click, disabled=false) {
+  const btn = add(parent,'button',label,'small');
+  btn.type = 'button';
+  btn.disabled = disabled;
+  btn.onclick = click;
+  return btn;
+}
+function stat(name,value) {
+  const item = add(stats,'div');
+  add(item,'span',name);
+  item.append(String(value));
+}
+function block(parent,title,cls) {
+  const node = add(parent,'div',null,cls || (parent === info ? 'block' : 'section'));
+  if (title) add(node,'h3',title);
+  return node;
+}
+function details(parent,label,value) {
+  const group = add(parent,'details');
+  add(group,'summary',label);
+  add(group,'pre',typeof value === 'string' ? value : format(value));
+}
+function fact(parent, label, value, cls) {
+  const row = add(parent,'div',null,'line');
+  add(row,'span',label,'dim');
+  add(row,'span',value,cls);
+}
+function goStep(step) {
+  const i = byStep.get(step);
+  if (i == null) {
+    jump.setCustomValidity('Step ' + step + ' is outside the current page or filter. Use a full trace or debug --break-step ' + step + '.');
+    jump.reportValidity();
+    return;
+  }
+  showEvent(i);
+}
+function jumpValue(e) {
+  if (jumpType.value === 'line') return trace.programs?.[byFrame.get(e.frame).programId]?.sources?.[e.pc]?.line;
+  return e[jumpType.value];
+}
+function updateJump() {
+  const name = jumpType.value === 'step' ? 'global step' :
+    jumpType.value === 'pc' ? 'PC in this invocation' : 'pseudocode line in this invocation';
+  const hint = 'Go to ' + name + ', press Enter' + (jumpType.value === 'step' ? '' : ' again for the next visit');
+  jump.setAttribute('aria-label',hint);
+  jump.title = hint;
+  jump.disabled = !events.length || (jumpType.value !== 'step' && !current);
+  jump.value = current ? jumpValue(current) ?? '' : '';
+  jump.setCustomValidity('');
+}
+function goTo(value) {
+  if (jumpType.value === 'step') return goStep(value);
+  const matches = e => e.frame === selected.id && jumpValue(e) === value;
+  let i = events.findIndex(e => e.step > current.step && matches(e));
+  if (i === -1) i = events.findIndex(matches);
+  if (i !== -1) return showEvent(i);
+  jump.setCustomValidity('No matching visit in f' + selected.id + ' on this page. Check the frame, filters and trace level.');
+  jump.reportValidity();
+}
+function stepButton(parent,label,step) {
+  if (step == null) return;
+  const btn = button(parent,label + '  #' + step,()=>goStep(step), !byStep.has(step));
+  if (btn.disabled) btn.title = 'Outside this trace page. Use debug --break-step ' + step + ' on the same snapshot.';
+}
+function setVisible() {
+  const frame = frameFilter.value === '' ? null : Number(frameFilter.value);
+  const kind = filter.value;
+  visible = [];
+  events.forEach((e,i) => {
+    if ((frame == null || frame === e.frame) && (!kind || kind === e.kind)) visible.push(i);
+  });
+  slider.max = Math.max(visible.length-1,0);
+}
+function showEvent(i) {
+  if (i == null || !events[i]) return;
+  const resetKind = filter.value && filter.value !== events[i].kind;
+  const resetFrame = frameFilter.value && Number(frameFilter.value) !== events[i].frame;
+  if (resetKind || resetFrame) {
+    if (resetKind) filter.value = '';
+    if (resetFrame) frameFilter.value = '';
+    setVisible();
+  }
+  cursor = filter.value || frameFilter.value ? visible.indexOf(i) : i;
+  current = events[i];
+  selected = byFrame.get(current.frame);
+  render();
+}
+function showFrame(frame) {
+  if (!frame) return;
+  if (first.has(frame.id)) { showEvent(first.get(frame.id)); return; }
+  frameFilter.value = '';
+  setVisible();
+  current = null;
+  selected = frame;
+  cursor = -1;
+  tab = 'Frame';
+  render();
+}
+function source(site, program) {
+  if (!site) return;
+  const lines = data.lines[program] || {};
+  if (site.line && lines[site.line] != null) {
+    const listing = add(code,'div',null,'mono');
+    listing.id = 'listing';
+    for (let n = site.line-5; n <= site.line+5; n++) {
+      if (lines[n] == null) continue;
+      const row = add(listing,'div',null,n === site.line ? 'executing' : '');
+      add(row,'span',String(n));
+      row.append(lines[n] || ' ');
+    }
+  } else if (site.pseudocode) {
+    add(code,'pre',site.pseudocode,'ok');
+  }
+  if (site.assembly) add(code,'pre',site.assembly,'address');
+  if (site.statement) add(code,'pre',site.statement);
+  if (site.instructionHex) add(code,'pre',site.vmAddress + '   ' + site.instructionHex,'dim');
+}
+function memoryName(src) {
+  if (!src) return 'Memory';
+  const who = src.accountIndex == null ? src.region : 'Account [' + src.accountIndex + ']';
+  return who + (src.field ? ' · ' + src.field + ' +' + src.offset : '');
+}
+function eventEvidence(e) {
+  const branch = e.branch;
+  if (branch) {
+    const box = block(code,'Branch · ' + branch.width + ' bit','section evidence');
+    const op = branch.operator.replace(/^signed_/,'');
+    const symbol = {equal:'==',not_equal:'!=',less_than:'<',less_or_equal:'<=',greater_than:'>',greater_or_equal:'>=',bit_set:'&'}[op];
+    add(box,'div',[branch.left ?? '?', symbol || op, branch.right ?? '?'].join(' '),'test');
+    const edge = branch.taken == null ? 'Outcome unknown' : (branch.taken ? 'Jumped' : 'Fell through');
+    add(box,'div',edge + (e.nextPc == null ? '' : ' to PC ' + e.nextPc) +
+      (branch.pseudocodeCondition == null ? '' : '   ·   C condition ' + branch.pseudocodeCondition));
+    add(box,'div','Target ' + branch.targetPc + '   ·   Fallthrough ' + branch.fallthroughPc,'dim');
+    for (const side of ['left','right']) {
+      const src = branch[side + 'Source'];
+      if (!src) continue;
+      const row = add(box,'div',null,'row');
+      add(row,'span',side + ' from ' + memoryName(src));
+      if (byStep.has(src.step)) stepButton(row,'Load',src.step);
+      else details(box,'Load #' + src.step + ' at PC ' + src.pc,
+        src.bytes + ' bytes at ' + src.address + ' = ' + src.value +
+        '\nsol-azy debug --snapshot snapshot.json --break-step ' + src.step);
+      if (src.account) add(box,'code',src.account,'dim');
+    }
+  } else if (e.memory) {
+    const mem = e.memory;
+    const box = block(code,memoryName(mem.source),'section evidence');
+    add(box,'pre',(e.kind === 'load' ? 'Read ' : 'Store operand ') + mem.bytes + ' bytes at ' +
+        mem.address + ' = ' + (mem.value ?? 'unavailable'),'ok');
+    if (mem.source?.account) add(box,'code',mem.source.account,'dim');
+  } else if (e.syscall) {
+    const box = block(code,'Syscall','section evidence');
+    add(box,'pre',e.syscall + '(' + (e.arguments || []).join(', ') + ')' +
+        (e.result == null ? '' : ' → ' + e.result),'ok');
+    const child = byFrame.get(e.cpiFrame);
+    if (child) button(box,'Open f' + child.id + ' · ' + label(child),()=>showFrame(child));
+  } else if (e.r0) {
+    add(code,'pre','Return r0 = ' + e.r0,'ok');
+  }
+  const visits = perPc.get(siteKey(e));
+  const actions = add(code,'div',null,'row section');
+  if (e.nextPc != null) add(actions,'span','Next PC ' + e.nextPc,'dim');
+  if (visits.length > 1) {
+    const index = visits.indexOf(byStep.get(e.step));
+    button(actions,'← Same PC',()=>showEvent(visits[index-1]), index === 0);
+    add(actions,'span',(index+1) + '/' + visits.length,'dim');
+    button(actions,'Same PC →',()=>showEvent(visits[index+1]), index === visits.length-1);
+  }
+  const live = block(code,'Pause here from the output directory');
+  add(live,'code','sol-azy debug --snapshot snapshot.json --break-step ' + e.step,'replay');
+}
+function showCode() {
+  code.replaceChildren();
+  const f = selected, e = current;
+  if (!f) {
+    const site = failure?.lastLocation || failure?.callerLocation;
+    add(code,'h2',failure?.message || 'Transaction completed');
+    add(code,'p',failure?.hint || 'Use path or full level to inspect sBPF instructions.','summary');
+    if (site) source(site, failure.programId);
+    if (failure?.logEvidence?.length) add(code,'pre',failure.logEvidence.join('\n'));
+    return;
+  }
+  const heading = add(code,'div',null,'row');
+  if (e) {
+    const site = trace.programs?.[f.programId]?.sources?.[e.pc];
+    add(heading,'h2','PC ' + e.pc);
+    add(heading,'span',e.kind,'kind');
+    add(heading,'span',site?.function || short(f.programId),'mono');
+    const line = site?.line ? 'pseudocode.c · line ' + site.line : 'VM instruction';
+    add(code,'p',line + (site?.blockPc == null ? '' : '   /   Block ' + site.blockPc) +
+      '   /   Call depth ' + e.callDepth + '   /   Frame ' + f.id,'summary');
+    source(site, f.programId);
+    eventEvidence(e);
+  } else {
+    add(heading,'h2',label(f));
+    add(code,'p',f.lastPc == null ? 'No sBPF instructions were recorded for this invocation.' :
+      'No events from this invocation are on the current page. Last PC ' + f.lastPc + '.','summary');
+    if (f.failure) add(code,'pre',f.failure,'bad');
+    if (f.callerLocation) {
+      const caller = byFrame.get(f.parent);
+      add(block(code,'Caller'),'p','PC ' + f.callerPc + '   /   ' + short(caller?.programId));
+      source(f.callerLocation, caller?.programId);
+      stepButton(code,'Go to caller',f.callerStep);
+    } else if (f.lastLocation) source(f.lastLocation, f.programId);
+    if (f.decoded) add(block(code,'Instruction'),'pre',format(f.decoded));
+  }
+}
+function showInfo() {
+  info.replaceChildren();
+  document.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.classList.toggle('chosen',tab === btn.dataset.tab);
+    btn.setAttribute('aria-pressed',tab === btn.dataset.tab);
+  });
+  const f = selected, e = current;
+  if (tab === 'Changes') {
+    if (!changes.length) add(info,'p','No simulated account changes.','dim');
+    function showChange(change) {
+      const box = block(info,change.before == null ? 'Created' : change.after == null ? 'Closed' : 'Changed');
+      add(box,'code',change.address);
+      fact(box,'Lamports',change.lamportDelta);
+      if (change.token?.amountDelta != null) fact(box,'Raw tokens',change.token.amountDelta);
+      if (change.firstDataChange) fact(box,'First changed byte',change.firstDataChange.offset);
+      details(box,'Inspect before and after',change);
+    }
+    changes.forEach(showChange);
+    if (trace.rolledBackChanges?.length) {
+      add(info,'h2','Discarded before rollback','gold');
+      add(info,'p','Differences from the final simulated state. These do not persist.','dim');
+      trace.rolledBackChanges.forEach(showChange);
+    }
+  } else if (tab === 'Registers') {
+    if (e?.registers) {
+      const box = block(info,'Before step ' + e.step);
+      e.registers.forEach((val,i) => {
+        const reg = 'r' + i, after = e.changed?.[reg];
+        fact(box,reg,val,'reg' + (after ? ' gold' : ''));
+        if (after != null) fact(box,'→',after,'reg ok');
+      });
+      add(info,'p','Changes use the next observation in this invocation.','dim');
+    } else add(info,'p','Select a step in a full trace to inspect registers.','dim');
+  } else if (tab === 'Logs') {
+    if (!data.logs?.length) add(info,'p','No runtime logs.','dim');
+    data.logs.forEach((line,i) => {
+      const live = f && f.firstLog != null && i >= f.firstLog && i <= (f.lastLog ?? data.logs.length-1);
+      add(info,'pre',i + '  ' + line,'logs' + (line.includes(' failed: ') ? ' error' : live ? ' current' : ''));
+    });
+  } else if (f) {
+    const box = block(info,'Instruction ' + f.instructionIndex + '   /   Frame ' + f.id + '   /   Depth ' + f.depth);
+    add(box,'h2',label(f));
+    add(box,'code',f.programId,'dim');
+    if (f.failure) add(box,'p',f.failure,'bad');
+    if (f.unitsConsumed != null) fact(box,'Compute units',num(f.unitsConsumed));
+    fact(box,'sBPF steps',num(f.stepCount));
+    const actions = add(box,'div',null,'row');
+    stepButton(actions,'Caller',f.callerStep);
+    stepButton(actions,'First',f.firstStep);
+    stepButton(actions,'Last',f.lastStep);
+    if (f.dataHex) details(box,'Instruction data · ' + f.dataHex.length/2 + ' bytes',f.dataHex);
+    if (f.decoded) details(box,'Decoded instruction',f.decoded);
+    if (f.handlers?.length) details(box,'Inferred handlers',f.handlers);
+    const image = trace.programs?.[f.programId];
+    if (image) {
+      const {sources, ...metadata} = image;
+      details(box,'Deployed program',metadata);
+    }
+    if (f.accounts.length) {
+      add(block(info,'Instruction accounts'),'small','Brackets show transaction key indices.');
+      f.accounts.forEach((account,i) => {
+        const row = block(info);
+        fact(row,'#' + i + '   [' + account.index + ']',(account.writable?'write':'read') + (account.signer?' · signer':''),'mono');
+        add(row,'code',account.address);
+      });
+    }
+  } else {
+    const box = block(info,'Transaction');
+    fact(box,'Wire version',trace.transactionVersion);
+    fact(box,'Signature check',trace.signatureVerification?'enabled':'disabled');
+    fact(box,'Fork accounts',trace.accountCount);
+    add(box,'h3','Fee payer');
+    add(box,'code',trace.feePayer);
+    if (trace.budget) details(box,'Budget',trace.budget);
+    if (trace.runtime) details(box,'Runtime',trace.runtime);
+    if (failure) details(box,'Failure',failure);
+  }
+}
+function render() {
+  const idx = current ? cursor : -1;
+  slider.disabled = !visible.length;
+  slider.value = String(Math.max(0,idx));
+  updateJump();
+  $('prev').disabled = idx <= 0;
+  $('next').disabled = idx >= visible.length-1;
+  $('position').textContent = (idx < 0 ? '—' : num(idx+1)) + ' / ' + num(visible.length);
+  for (const [id,btn] of buttons) {
+    btn.classList.toggle('chosen',id === selected?.id);
+    btn.setAttribute('aria-current',id === selected?.id);
+  }
+  const active = buttons.get(selected?.id);
+  if (active) {
+    const r = active.getBoundingClientRect(), box = tree.getBoundingClientRect();
+    if (r.top < box.top || r.bottom > box.bottom) tree.scrollTop += r.top - box.top - tree.clientHeight/3;
+  }
+  showCode();
+  showInfo();
+}
+$('status').textContent = failure ? 'Failed' : 'Succeeded';
+$('status').className = failure ? 'bad' : 'ok';
+stat('Slot',data.slot);
+stat('Commitment',trace.commitment);
+stat('Compute',num(data.units) + ' CU');
+stat('Fee',data.fee == null ? 'none' : num(data.fee) + ' lamports');
+if (trace.stepCount != null) stat('Steps',num(trace.stepCount));
+document.title = (failure ? 'Failed' : 'Succeeded') + ' · Slot ' + data.slot + ' · Sol-Azy';
+if (failure) {
+  const summary = add($('notice'),'div',null,'row');
+  add(summary,'strong',failure.knownError?.name || failure.anchorLog?.name || 'Transaction failed','bad');
+  add(summary,'span',failure.message);
+  const target = failure.lastStep ?? failure.callerStep;
+  if (target != null && byStep.has(target)) stepButton(summary,'Show stop',target);
+  else if (byFrame.has(failure.frame)) button(summary,'Show frame',()=>showFrame(byFrame.get(failure.frame)));
+  const hint = failure.hint || failure.anchorLog?.message || failure.knownError?.message;
+  if (hint) add($('notice'),'p',hint);
+  if (failure.earlierCreation) {
+    const earlier = failure.earlierCreation;
+    const link = add($('notice'),'div',null,'row');
+    add(link,'code',failure.account);
+    if (byFrame.has(earlier.frame)) button(link,'Show earlier creation',()=>showFrame(byFrame.get(earlier.frame)));
+    stepButton(link,'Earlier caller',earlier.callerStep);
+  }
+  const extra = add($('notice'),'details');
+  add(extra,'summary','Failure evidence and observed decisions');
+  for (const line of failure.logEvidence || []) add(extra,'pre',line);
+  for (const decision of failure.decisions || []) {
+    const row = add(extra,'div',null,'row');
+    stepButton(row,'PC ' + decision.pc,decision.step);
+    add(row,'code',decision.location.pseudocode || decision.location.statement || decision.location.assembly);
+  }
+  details(extra,'Full failure record',failure);
+}
+if (trace.comparison) {
+  const match = trace.comparison.matched;
+  add($('notice'),'div',match ? 'Validator matched ' + trace.comparison.fields.length + ' fields at this slot.' :
+    'Validator mismatch. Inspect the differences before relying on this trace.',match?'ok':'bad');
+  if (!match) details($('notice'),'Differences',trace.comparison.differences);
+}
+for (const warning of trace.warnings || []) add($('notice'),'p',warning,'gold');
+$('count').textContent = frames.length + ' total';
+frames.forEach(f => {
+  if (first.has(f.id)) {
+    const opt = add(frameFilter,'option','f' + f.id + ' · ' + label(f));
+    opt.value = String(f.id);
+  }
+  const btn = button(tree,'',()=>showFrame(f));
+  btn.style.paddingLeft = (10 + (f.depth-1)*13) + 'px';
+  btn.title = 'ix ' + f.instructionIndex + ', f' + f.id + ' · ' + f.programId;
+  add(btn,'span',(f.failure?'× ':'') + label(f),'title' + (f.failure?' bad':''));
+  const sub = add(btn,'span',null,'meta');
+  add(sub,'span','ix ' + f.instructionIndex + ' · f' + f.id + '  ' + short(f.programId));
+  if (f.unitsConsumed != null) add(sub,'span',num(f.unitsConsumed) + ' CU');
+  buttons.set(f.id,btn);
+});
+if (!frames.length) add(tree,'p',trace.level === 'summary' ? 'Use calls, path or full level to list invocations.' :
+  'No program invocation reached.','empty');
+for (const kind of [...new Set(events.map(e=>e.kind))].sort()) {
+  const option = add(filter,'option',kind);
+  option.value = kind;
+}
+const bounds = trace.matchingSteps == null ? 'No step recording at ' + trace.level + ' level.' :
+  trace.level + ' · ' + num(events.length) + ' of ' + num(trace.matchingSteps) + ' matching events · offset ' +
+  num(trace.offset) + (trace.nextOffset == null ? '' : ' · next page --offset ' + trace.nextOffset);
+const scope = Object.entries(trace.filters || {}).filter(([,v])=>v!=null)
+  .map(([key,value])=>key+' '+(key==='programId'?short(value):value));
+$('bounds').textContent = [bounds,...scope].join(' · ');
+frameFilter.disabled = !events.length;
+filter.disabled = !events.length;
+function updateFilters(other) {
+  setVisible();
+  if (!visible.length) {
+    other.value = '';
+    setVisible();
+  }
+  const i = current ? byStep.get(current.step) : 0;
+  showEvent(visible.find(j=>j>=i) ?? visible[visible.length-1]);
+}
+filter.onchange = () => updateFilters(frameFilter);
+frameFilter.onchange = () => updateFilters(filter);
+if (trace.filters?.pc != null) jumpType.value = 'pc';
+jumpType.onchange = () => { updateJump(); jump.focus(); jump.select(); };
+slider.oninput = ()=>showEvent(visible[Number(slider.value)]);
+jump.oninput = ()=>jump.setCustomValidity('');
+jump.onkeydown = e=>{ if(e.key==='Enter' && jump.value !== '') goTo(jump.valueAsNumber); };
+$('prev').onclick = ()=>showEvent(visible[cursor-1]);
+$('next').onclick = ()=>showEvent(visible[current ? cursor+1 : 0]);
+document.querySelectorAll('[data-tab]').forEach(btn=>btn.onclick=()=>{
+  tab = btn.dataset.tab;
+  showInfo();
+  info.scrollTop = 0;
+});
+document.addEventListener('keydown',e=>{
+  if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (e.key === 'ArrowLeft') $('prev').click();
+  else if (e.key === 'ArrowRight') $('next').click();
+  else if (e.key === 'Home') showEvent(visible[0]);
+  else if (e.key === 'End') showEvent(visible[visible.length-1]);
+  else return;
+  e.preventDefault();
+});
+setVisible();
+const stop = failure?.lastStep ?? failure?.callerStep;
+if (byStep.has(stop)) showEvent(byStep.get(stop));
+else if (failure && byFrame.has(failure.frame)) showFrame(byFrame.get(failure.frame));
+else if (events.length) showEvent(0);
+else { selected = frames[0]; render(); }
+</script>
+</body>
+</html>

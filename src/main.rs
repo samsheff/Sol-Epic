@@ -14,6 +14,8 @@ mod parsers;
 mod printers;
 mod recap;
 mod reverse;
+mod simulation;
+mod solana_rpc;
 mod state;
 
 use crate::state::app_state::AppState;
@@ -87,6 +89,12 @@ pub enum Commands {
     },
     /// Browse a decompilation, search code or trace calls back to handlers.
     Explore(commands::explore_command::ExploreCmd),
+    /// Simulate a wire transaction on a read-only Solana fork and explain its execution.
+    Simulate(simulation::SimulateCmd),
+    /// Pause the live sBPF interpreter and inspect decompiled code, registers and memory.
+    Debug(simulation::DebugCmd),
+    /// Serve read-only simulateTransaction and debugTransaction JSON-RPC.
+    Rpc(simulation::RpcCmd),
     // example: cargo run -- dotting -c functions.json -f cfg.dot -r cfg_reduced.dot
     Dotting {
         #[clap(
@@ -152,6 +160,7 @@ pub enum Commands {
 async fn main() -> anyhow::Result<()> {
     fmt::Subscriber::builder()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "sol_azy=error".into()))
+        .with_writer(std::io::stderr)
         .pretty()
         .init();
 

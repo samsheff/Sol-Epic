@@ -1,10 +1,17 @@
 # sol-azy
 
-**sol-azy** is a modular CLI toolchain for static analysis and reverse engineering of Solana sBPF programs.  
-It supports disassembly, semantic decompilation, control flow analysis, and custom Starlark-based rules.
+**sol-azy** decompiles Solana sBPF programs and runs transactions against
+a read-only fork of a Solana cluster. Step through a deployed program,
+follow cross-program invocations (CPIs) and see the branches that led to a
+result. Closed-source programs work without a local build, debug symbols or
+an IDL.
 
 ## Features
 
+- [Simulate, debug and replay transactions](docs/src/cli/simulate.md) from a live RPC or a portable snapshot
+- Serve `simulateTransaction` and `debugTransaction` over local JSON-RPC
+- Follow the execution path in a standalone HTML report or the live terminal debugger
+- Match executed instructions to assembly, C-like pseudocode, branch values and their input bytes
 - Compile Solana programs (Anchor or native SBF)
 - Build an audit-friendly snapshot of each program in an Anchor project. **(NEW)**
 - Perform static AST-based security analysis with Starlark rules
@@ -18,17 +25,17 @@ It supports disassembly, semantic decompilation, control flow analysis, and cust
 
 ### Prerequisites
 
-- [Rust + Cargo](https://www.rust-lang.org/tools/install)
-- (only for Build command)[ Solana CLI](https://docs.solana.com/cli/install-solana-cli-tools)
+- [Rust + Cargo](https://www.rust-lang.org/tools/install) 1.97.1 or newer
+- [Solana CLI](https://docs.solana.com/cli/install-solana-cli-tools) for building Solana programs
 - (Optional) [Anchor](https://www.anchor-lang.com/) for Anchor-based projects
 
 ### Installation
 
 ```bash
-git clone https://github.com/your-org/sol-azy.git
-cd sol-azy
-cargo build --release
-````
+git clone https://github.com/samsheff/Sol-Epic.git
+cd Sol-Epic
+cargo build --release --locked
+```
 
 Or for development:
 
@@ -38,7 +45,46 @@ cargo run -- <command> [options]
 
 ## Usage
 
-Here are some basic examples. See [docs](https://fuzzinglabs.github.io/sol-azy/introduction.html) for full documentation.
+### Debug a mainnet transaction
+
+Try the [unsigned Jupiter and PumpSwap fixture](test_cases/mainnet_simulation/README.md)
+from the repository root. The commands only read mainnet state. No wallet is needed.
+
+```sh
+app=./target/release/sol-azy
+rpc=https://api.mainnet-beta.solana.com
+"$app" simulate --rpc-url "$rpc" \
+  --transaction-file test_cases/mainnet_simulation/route-v1.tx \
+  --replace-recent-blockhash --html --out-dir target/route
+
+"$app" debug --snapshot target/route/snapshot.json
+```
+
+Open `target/route/trace.html` locally to follow calls, step through branches
+and see the corresponding pseudocode. At the debugger prompt, try `input`,
+`accounts`, `list`, `regs`, `s` and `c`. To revisit a specific event, run
+`debug --snapshot target/route/snapshot.json --break-step N` with its global
+step number. On a failed transaction, `--break-on-error` goes straight to
+the last instruction of the failing program or its caller's CPI.
+
+Use `--level summary` for a quick failure explanation. For an LLM, start
+with `--json --level path` or stream all instructions with
+`--level full --export-steps --out-dir target/full`. To give another tool
+access to the same bank, run the read-only server.
+
+```sh
+"$app" rpc --snapshot target/route/snapshot.json --bind 127.0.0.1:8899
+```
+
+Use `rpc --rpc-url "$rpc"` for a fresh fork per request. The server never
+submits transactions. To check a specific run against a validator, explicitly
+add `--verify-with-rpc` to a live CLI simulation. This sends the transaction
+to the configured provider's `simulateTransaction` and compares every result
+field at the same slot. Outcomes can change as accounts and programs change.
+
+Read the [simulation guide](docs/src/cli/simulate.md) for JSON-RPC examples,
+trace fields, limitations and a failure walkthrough. See the
+[CLI reference](docs/src/cli_usage.md) for the other commands.
 
 ### Build a project
 
@@ -231,19 +277,19 @@ To:
 
 ## Documentation
 
-The project includes full [mdBook documentation](https://github.com/FuzzingLabs/sol-azy/tree/master/docs):
+See the [mdBook contents](docs/src/SUMMARY.md) for the full guide.
 
 ### Serve the docs
 
 ```bash
-cd book
+cd docs
 mdbook serve
 ```
 
 ### Build the docs
 
 ```bash
-cd book
+cd docs
 mdbook build
 ```
 

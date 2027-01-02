@@ -304,7 +304,14 @@ pub(crate) fn load_executable(
             target_bytecode.display()
         )
     })?;
-    let labeling = labeling && supports_labels(&elf);
+    executable_from_bytes(&elf, labeling)
+}
+
+pub(crate) fn executable_from_bytes(
+    elf: &[u8],
+    labeling: bool,
+) -> Result<Executable<TestContextObject>> {
+    let labeling = labeling && supports_labels(elf);
     let mut loader = BuiltinProgram::new_loader(Config {
         enable_symbol_and_section_labels: labeling,
         ..Config::default()
@@ -315,7 +322,7 @@ pub(crate) fn load_executable(
         .map_err(|e| anyhow::anyhow!("Failed to register syscalls: {:?}", e))?;
 
     let loader = Arc::new(loader);
-    match Executable::<TestContextObject>::from_elf(&elf, loader) {
+    match Executable::<TestContextObject>::from_elf(elf, loader) {
         Ok(executable) => Ok(executable),
         Err(err) => {
             error!("Executable constructor failed: {:?}", err);

@@ -48,6 +48,9 @@ impl AppState {
                 info!("Semantic decompilation completed.");
             }
             Commands::Explore(cmd) => commands::explore_command::run(cmd)?,
+            Commands::Simulate(cmd) => cmd.run().await?,
+            Commands::Debug(cmd) => cmd.run().await?,
+            Commands::Rpc(cmd) => cmd.run().await?,
             Commands::Dotting {
                 config,
                 reduced_dot_path,

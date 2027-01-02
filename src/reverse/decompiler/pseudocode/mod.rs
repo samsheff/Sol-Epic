@@ -30,6 +30,14 @@ use std::{
     fmt::Write,
 };
 
+/// A one-based line in the C view. Only a branch can have its test
+/// inverted, e.g. a jne that becomes if (a == b) on fallthrough.
+#[derive(Clone, Copy)]
+pub(super) struct SourceLine {
+    pub number: usize,
+    pub inverted: bool,
+}
+
 pub(super) struct Printer<'a> {
     layouts: &'a BTreeMap<usize, ProgramInputLayout>,
     pub labels: BTreeMap<usize, String>,
@@ -99,7 +107,7 @@ impl<'a> Printer<'a> {
         low: &LowFunction,
         f: &SemanticFunction,
         inline: Option<&InstructionHandler>,
-    ) -> String {
+    ) -> (String, Vec<(usize, SourceLine)>) {
         let pc = f.start_pc;
         let entry = inline.map_or(pc, |h| h.match_block);
         let entry_edge = inline.and_then(|h| {
@@ -200,7 +208,9 @@ impl<'a> Printer<'a> {
         }
         let mut initial = Code::default();
         context.copies(entry_edge.map(|(from, _)| from), entry, &mut initial);
-        initial.write(&mut output);
+        let mut lines = Vec::new();
+        let mut line = output.lines().count();
+        initial.write(&mut output, &mut line, &mut lines);
 
         let mut graph = BTreeMap::new();
         let mut skip_until = 0;
@@ -230,21 +240,25 @@ impl<'a> Printer<'a> {
                     if let Some(copy) =
                         context.direct_copy(&insn.operation, statement, &next.operation, next_stmt)
                     {
-                        block.code.line(copy);
+                        block.code.at(statement.pc, copy);
                         ops.next();
                         continue;
                     }
                 }
-                context.emit(&mut block.code, &insn.operation, statement);
+                block.code.statement(statement.pc, |code| {
+                    context.emit(code, &insn.operation, statement)
+                });
             }
             let edge = |to| context.edge(b.start_pc, to);
-            block.exit = match b.instructions.last().map(|i| &i.operation) {
+            let last = b.instructions.last();
+            block.exit = match last.map(|i| &i.operation) {
                 Some(Op::Branch {
                     condition,
                     taken,
                     fallthrough,
                 }) => Exit::Branch(
                     Test {
+                        pc: last.unwrap().address.pc,
                         prefer_negative: condition.operator == ComparisonOperator::NotEqual,
                         positive: context.names.condition(condition, false),
                         negative: context.names.condition(condition, true),
@@ -257,9 +271,9 @@ impl<'a> Printer<'a> {
             };
             graph.insert(b.start_pc, block);
         }
-        control::structure(entry, graph, &mut output);
+        control::structure(entry, graph, &mut output, &mut lines);
         output.push_str("}\n");
-        output
+        (output, lines)
     }
 }
 

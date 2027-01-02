@@ -2,6 +2,7 @@
 name = "sol-azy"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97.1"
 
 [[bin]]
 name = "sol-azy"
@@ -20,6 +21,7 @@ regex = "1.11.1"
 serde_json = "1.0.140"
 include_dir = "0.7.4"
 serde = { version = "1.0.219", features = ["derive"] }
+serde_with = "3"
 prettytable-rs = "0.10.0"
 proc-macro2 = { version = "1.0.94", features = ["span-locations"] }
 solana-sbpf = { git = "https://github.com/anza-xyz/sbpf", tag = "v0.14.2" }
@@ -29,7 +31,36 @@ indicatif = "0.17.11"
 reqwest = { version = "0.11.27", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
 base64 = "0.21"
-solana-sdk = "1.18"
+# Agave runtime and wire types used by the forked debugger. Keep the static
+# decompiler's pinned sbpf separate from the VM's execution dependency.
+litesvm = { version = "=0.18.6", features = ["sbpf-debugger", "precompiles", "persistence-internal", "serde"] }
+agave-feature-set = "~4.3.2"
+solana-account = "4.7"
+solana-account-decoder = { version = "=4.3.2", features = ["agave-unstable-api"] }
+solana-address = { version = "2.9", features = ["serde", "decode"] }
+solana-address-lookup-table-interface = "~3.2"
+solana-clock = "3.2"
+solana-fee-structure = "4.1"
+solana-hash = "4.7"
+solana-loader-v3-interface = "8"
+solana-loader-v4-interface = "3.1"
+solana-message = "4.6"
+solana-nonce = { version = "3.3", features = ["wincode"] }
+solana-nonce-account = { version = "4.3", features = ["wincode"] }
+solana-program-runtime = { version = "~4.3.2", features = ["agave-unstable-api"] }
+solana-runtime-transaction = { version = "~4.3.2", features = ["agave-unstable-api"] }
+solana-sdk-ids = "3.1"
+solana-transaction = { version = "4.3", features = ["wincode", "verify"] }
+solana-transaction-context = { version = "~4.3.2", features = ["agave-unstable-api"] }
+solana-transaction-error = "~3.4"
+solana-transaction-status = { version = "=4.3.2", features = ["agave-unstable-api"] }
+solana-system-interface = "3.3"
+solana-sysvar = { version = "~4.2", features = ["wincode"] }
+spl-token-interface = "3"
+spl-token-2022-interface = "3.1"
+wincode = "0.6"
+bs58 = "0.5"
+axum = "0.8"
 thiserror = "1"
 sha2 = "0.10.8"
 hex = "0.4"
@@ -38,4 +69,5 @@ once_cell = "1.21.3"
 allocative = "=0.3.4"
 
 [dev-dependencies]
+solana-instruction = "3.5"
 tempfile = "3"

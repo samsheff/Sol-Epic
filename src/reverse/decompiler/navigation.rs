@@ -7,7 +7,7 @@ mod reachability;
 pub use reachability::ReverseReachability;
 
 use super::{
-    pseudocode::Printer,
+    pseudocode::{Printer, SourceLine},
     recognizers::RecognizerContext,
     semantic::{DispatchBasis, HandlerTarget, SemanticProgram},
     summary::{CallSite, FunctionEffects},
@@ -94,6 +94,17 @@ impl Listing {
 }
 
 pub(super) fn build(context: &RecognizerContext, program: &SemanticProgram) -> (Program, String) {
+    let (index, code, _) = build_mapped(context, program);
+    (index, code)
+}
+
+/// The map references canonical function bodies. Inline handler excerpts
+/// can duplicate those statements elsewhere in the same file.
+pub(super) fn build_mapped(
+    context: &RecognizerContext,
+    program: &SemanticProgram,
+) -> (Program, String, BTreeMap<usize, SourceLine>) {
+    let mut pc_lines = BTreeMap::new();
     let low = context.program;
     let printer = Printer::new(context, program);
     let mut code = format!(
@@ -138,12 +149,17 @@ pub(super) fn build(context: &RecognizerContext, program: &SemanticProgram) -> (
         )
     });
     for (original, f) in order {
-        let body = printer.function(original, f, None);
+        let (body, lines) = printer.function(original, f, None);
+        let body = listing.append(&body, &f.effects);
+        pc_lines.extend(lines.into_iter().map(|(pc, mut line)| {
+            line.number += body.first_line - 1;
+            (pc, line)
+        }));
         functions.push(Function {
             pc: f.start_pc,
             name: f.name.clone(),
             label: printer.labels[&f.start_pc].clone(),
-            body: listing.append(&body, &f.effects),
+            body,
         });
     }
     let mut handlers = Vec::new();
@@ -160,7 +176,7 @@ pub(super) fn build(context: &RecognizerContext, program: &SemanticProgram) -> (
                 .iter()
                 .filter(|b| pcs.binary_search(&b.start_pc).is_ok());
             let effects = FunctionEffects::from_blocks(f.start_pc, selected);
-            let code = printer.function(&low.functions[index], f, Some(h));
+            let (code, _) = printer.function(&low.functions[index], f, Some(h));
             Some(listing.append(&code, &effects))
         } else {
             None
@@ -191,5 +207,6 @@ pub(super) fn build(context: &RecognizerContext, program: &SemanticProgram) -> (
             reverse_reachability: None,
         },
         listing.code,
+        pc_lines,
     )
 }

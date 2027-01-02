@@ -10,12 +10,17 @@ Make sure the following tools are installed on your system:
 
 | Tool         | Purpose                     | Install link / command                     |
 |--------------|-----------------------------|--------------------------------------------|
-| **Rust**     | Required to compile sol-azy | https://rustup.rs                          |
+| **Rust**     | 1.97.1 or newer to compile sol-azy | https://rustup.rs                          |
 | **cargo**    | Rust package manager        | Included with `rustup`                     |
 | **Solana CLI** | Needed for SBF builds       | https://docs.solana.com/cli/install-solana-cli |
 | **anchor** *(optional)* | For Anchor-based projects   | `cargo install --git https://github.com/coral-xyz/anchor anchor-cli --locked` |
 
-Verify installations:
+The simulator and debugger need only the compiled CLI and a Solana RPC
+endpoint or a captured snapshot. The mainnet verification script also
+requires Python 3.9 or newer. Solana CLI, Anchor and a wallet are optional
+for these workflows.
+
+Check the tools you plan to use.
 
 ```bash
 rustc --version
@@ -29,8 +34,8 @@ anchor --version # optional
 ## 2. Clone the Repository
 
 ```bash
-git clone https://github.com/FuzzingLabs/sol-azy
-cd sol-azy
+git clone https://github.com/samsheff/Sol-Epic.git
+cd Sol-Epic
 ```
 
 ---
@@ -38,13 +43,13 @@ cd sol-azy
 ## 3. Build the Tool
 
 ```bash
-cargo build --release
+cargo build --release --locked
 ```
 
-The binary will be available at:
+Check the [simulator](cli/simulate.md) options after building.
 
 ```bash
-./target/release/sol-azy
+./target/release/sol-azy simulate --help
 ```
 
 You can also run sol-azy in development using:
@@ -65,10 +70,6 @@ mdbook serve docs
 ```
 
 Then open [http://localhost:3000](http://localhost:3000)
-
----
-
-Certainly! Here's a "Known Issues & Troubleshooting" section that addresses the `Cargo.lock` version mismatch and related errors when building Solana programs with Anchor:
 
 ---
 

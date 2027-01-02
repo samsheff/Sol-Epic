@@ -1,13 +1,16 @@
 //! Reduce single-entry regions. An arm may absorb a block only if no other
 //! edge enters it. Any remaining edges retain explicit labels and gotos.
 
+use super::SourceLine;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 type Pc = usize;
 
 enum Line {
-    Text(String),
+    // Keep the originating instruction on the line through region reduction,
+    // indentation and branch inversion. Synthetic braces have no source PC.
+    Text(String, Option<(Pc, bool)>),
     JoinCopy(String, String),
 }
 
@@ -16,7 +19,28 @@ pub(super) struct Code(Vec<(usize, Line)>);
 
 impl Code {
     pub fn line(&mut self, text: impl Into<String>) {
-        self.0.push((0, Line::Text(text.into())));
+        self.0.push((0, Line::Text(text.into(), None)));
+    }
+
+    pub fn at(&mut self, pc: Pc, text: String) {
+        self.condition(pc, false, text);
+    }
+
+    fn condition(&mut self, pc: Pc, inverted: bool, text: String) {
+        self.0.push((0, Line::Text(text, Some((pc, inverted)))));
+    }
+
+    pub fn statement(&mut self, pc: Pc, emit: impl FnOnce(&mut Self)) {
+        let start = self.0.len();
+        emit(self);
+        for (_, line) in &mut self.0[start..] {
+            if let Line::Text(text, origin) = line {
+                if !text.starts_with("//") {
+                    *origin = Some((pc, false));
+                    break;
+                }
+            }
+        }
     }
 
     pub fn copy(&mut self, name: String, value: String) {
@@ -42,14 +66,14 @@ impl Code {
             (yes.0.as_slice(), no.0.as_slice())
         {
             if a == b {
-                let value = match (x.as_str(), y.as_str()) {
-                    ("1", "0") => format!("({})", test.positive),
-                    ("0", "1") => format!("({})", test.negative),
-                    _ if test.prefer_negative => format!("{} ? {y} : {x}", test.negative),
-                    _ => format!("{} ? {x} : {y}", test.positive),
+                let (value, inverted) = match (x.as_str(), y.as_str()) {
+                    ("1", "0") => (format!("({})", test.positive), false),
+                    ("0", "1") => (format!("({})", test.negative), true),
+                    _ if test.prefer_negative => (format!("{} ? {y} : {x}", test.negative), true),
+                    _ => (format!("{} ? {x} : {y}", test.positive), false),
                 };
                 if a.len() + value.len() <= 76 {
-                    self.line(format!("{a} = {value};"));
+                    self.condition(test.pc, inverted, format!("{a} = {value};"));
                     return;
                 }
             }
@@ -63,7 +87,7 @@ impl Code {
         if then.0.is_empty() && otherwise.0.is_empty() {
             return;
         }
-        self.line(format!("if ({condition}) {{"));
+        self.condition(test.pc, flip, format!("if ({condition}) {{"));
         self.nest(then);
         if !otherwise.0.is_empty() {
             self.line("} else {");
@@ -72,11 +96,23 @@ impl Code {
         self.line("}");
     }
 
-    pub fn write(self, output: &mut String) {
+    pub fn write(self, output: &mut String, number: &mut usize, lines: &mut Vec<(Pc, SourceLine)>) {
         for (depth, line) in self.0 {
+            *number += 1;
             output.push_str(&"    ".repeat(1 + depth));
             match line {
-                Line::Text(text) => writeln!(output, "{text}"),
+                Line::Text(text, pc) => {
+                    if let Some((pc, inverted)) = pc {
+                        lines.push((
+                            pc,
+                            SourceLine {
+                                number: *number,
+                                inverted,
+                            },
+                        ));
+                    }
+                    writeln!(output, "{text}")
+                }
                 Line::JoinCopy(name, value) => writeln!(output, "{name} = {value};"),
             }
             .unwrap();
@@ -85,6 +121,7 @@ impl Code {
 }
 
 pub(super) struct Test {
+    pub pc: Pc,
     pub prefer_negative: bool,
     pub positive: String,
     pub negative: String,
@@ -103,7 +140,7 @@ pub(super) enum Exit {
     Branch(Test, Edge, Edge),
     Switch {
         value: String,
-        cases: Vec<(String, Edge)>,
+        cases: Vec<(Pc, String, Edge)>,
         default: Edge,
     },
 }
@@ -129,7 +166,7 @@ impl Exit {
         };
         a.into_iter()
             .chain(b)
-            .chain(cases.iter().filter_map(|(_, e)| e.target))
+            .chain(cases.iter().filter_map(|(_, _, e)| e.target))
     }
 }
 
@@ -190,7 +227,7 @@ fn reduce(
                 block.exit = child.exit;
             }
             Exit::Switch { cases, default, .. } => {
-                for edge in cases.iter_mut().map(|(_, e)| e).chain([default]) {
+                for edge in cases.iter_mut().map(|(_, _, e)| e).chain([default]) {
                     while absorb(edge, blocks, incoming) {
                         changed = true;
                     }
@@ -229,27 +266,32 @@ fn reduce(
                         ..Edge::default()
                     });
                 } else if back_edge {
-                    let (repeat, leave, condition, stop) = if yes.target == Some(pc) {
+                    let inverted = yes.target != Some(pc);
+                    let (repeat, leave, condition, stop) = if !inverted {
                         (yes, no, test.positive, test.negative)
                     } else {
                         (no, yes, test.negative, test.positive)
                     };
                     let body = std::mem::take(&mut block.code);
                     if body.0.is_empty() {
-                        block.code.line(format!("while ({condition}) {{"));
+                        block
+                            .code
+                            .condition(test.pc, inverted, format!("while ({condition}) {{"));
                         block.code.nest(repeat.code);
                         block.code.line("}");
                     } else if repeat.code.0.is_empty() {
                         block.code.line("do {");
                         block.code.nest(body);
-                        block.code.line(format!("}} while ({condition});"));
+                        block
+                            .code
+                            .condition(test.pc, inverted, format!("}} while ({condition});"));
                     } else {
                         block.code.line("while (true) {");
                         block.code.nest(body);
-                        block
-                            .code
-                            .0
-                            .push((1, Line::Text(format!("if ({stop}) break;"))));
+                        block.code.0.push((
+                            1,
+                            Line::Text(format!("if ({stop}) break;"), Some((test.pc, !inverted))),
+                        ));
                         block.code.nest(repeat.code);
                         block.code.line("}");
                     }
@@ -275,7 +317,12 @@ fn jump(edge: &mut Edge, next: Option<Pc>, labels: &mut BTreeSet<Pc>) {
     }
 }
 
-pub(super) fn structure(entry: Pc, mut blocks: BTreeMap<Pc, Block>, out: &mut String) {
+pub(super) fn structure(
+    entry: Pc,
+    mut blocks: BTreeMap<Pc, Block>,
+    out: &mut String,
+    lines: &mut Vec<(Pc, SourceLine)>,
+) {
     loop {
         let mut incoming = BTreeMap::from([(entry, 1usize)]);
         for pc in blocks.values().flat_map(|b| b.exit.targets()) {
@@ -320,7 +367,7 @@ pub(super) fn structure(entry: Pc, mut blocks: BTreeMap<Pc, Block>, out: &mut St
                 // Use break for a shared continuation, even when another
                 // block (often the short-input error path) comes first.
                 let mut counts = BTreeMap::new();
-                for target in cases.iter().filter_map(|(_, e)| e.target) {
+                for target in cases.iter().filter_map(|(_, _, e)| e.target) {
                     *counts.entry(target).or_insert(0) += 1;
                 }
                 let join = counts
@@ -331,8 +378,17 @@ pub(super) fn structure(entry: Pc, mut blocks: BTreeMap<Pc, Block>, out: &mut St
                     .or(next);
                 block.code.line(format!("switch ({value}) {{"));
                 let mut arms = Code::default();
-                for (label, mut edge) in cases.into_iter().chain([("default: {".into(), default)]) {
-                    arms.line(label);
+                let labels_and_edges = cases
+                    .into_iter()
+                    .map(|(pc, label, edge)| (Some(pc), label, edge));
+                for (pc, label, mut edge) in
+                    labels_and_edges.chain([(None, "default: {".into(), default)])
+                {
+                    if let Some(pc) = pc {
+                        arms.at(pc, label);
+                    } else {
+                        arms.line(label);
+                    }
                     if edge.target.is_some() && edge.target == join {
                         edge.code.line("break;");
                     } else {
@@ -351,10 +407,12 @@ pub(super) fn structure(entry: Pc, mut blocks: BTreeMap<Pc, Block>, out: &mut St
         }
         result.push((pc, block.code));
     }
+    let mut number = out.lines().count();
     for (pc, code) in result {
         if labels.contains(&pc) {
             writeln!(out, "block_{pc}:").unwrap();
+            number += 1;
         }
-        code.write(out);
+        code.write(out, &mut number, lines);
     }
 }

@@ -1,8 +1,8 @@
-use anyhow::Result;
+use crate::solana_rpc::SolanaRpc;
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose, Engine};
-use reqwest::Client;
-use serde_json::json;
-use solana_sdk::pubkey::Pubkey;
+use serde_json::{json, Value};
+use solana_address::Address as Pubkey;
 use std::{fs, path::Path};
 
 /// Default RPC endpoint (mainnet‑beta).
@@ -39,9 +39,24 @@ fn report_anchor_discriminator(data: &[u8]) -> &[u8] {
         );
         return disc;
     }
-    return &[];
+    &[]
 }
 
+pub(crate) async fn account_info(
+    client: &SolanaRpc,
+    key: &str,
+    metadata_only: bool,
+) -> Result<Value> {
+    let mut config = json!({"encoding":"base64"});
+    if metadata_only {
+        config["dataSlice"] = json!({"offset":0, "length":0});
+    }
+    let mut result: Value = client.call("getAccountInfo", json!([key, config])).await?;
+    Ok(result
+        .get_mut("value")
+        .context("missing getAccountInfo value")?
+        .take())
+}
 
 /// Fetches an arbitrary Solana account.
 ///
@@ -49,28 +64,16 @@ fn report_anchor_discriminator(data: &[u8]) -> &[u8] {
 ///   and returns a `Vec<u8>` starting exactly at the ELF header.
 /// * Otherwise, the raw account data is returned unmodified.
 async fn fetch_account_contents(rpc_url: &str, account: &str) -> Result<AccountFetch> {
-    let client = Client::new();
-
-    // Single round‑trip: getAccountInfo
-    let request_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getAccountInfo",
-        "params": [
-            account,
-            { "encoding": "base64" }
-        ]
-    });
-
-    let res = client.post(rpc_url).json(&request_body).send().await?;
-    let res_json: serde_json::Value = res.json().await?;
-    let value = &res_json["result"]["value"];
-
+    let client = SolanaRpc::new(rpc_url)?;
+    let value = account_info(&client, account, false).await?;
     if value.is_null() {
-        return Err(anyhow::anyhow!("Account not found: can't fetch any value using this pubkey, probably invalid pubkey"));
+        return Err(anyhow::anyhow!(
+            "Account not found: can't fetch any value using this pubkey, probably invalid pubkey"
+        ));
     }
 
-    let executable = value["executable"].as_bool()
+    let executable = value["executable"]
+        .as_bool()
         .ok_or_else(|| anyhow::anyhow!("Missing `executable` flag"))?;
 
     let data_base64 = value["data"][0]
@@ -87,19 +90,9 @@ async fn fetch_account_contents(rpc_url: &str, account: &str) -> Result<AccountF
         // Bytes [4..36] hold the ProgramData pubkey
         let programdata_pubkey = Pubkey::new_from_array(decoded_data[4..36].try_into().unwrap()); // will not crash since len >= 36 and it is sliced for 32 bytes
 
-        let request_body = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "getAccountInfo",
-            "params": [
-                programdata_pubkey.to_string(),
-                { "encoding": "base64" }
-            ]
-        });
-
-        let res = client.post(rpc_url).json(&request_body).send().await?;
-        let res_json: serde_json::Value = res.json().await?;
-        let value = &res_json["result"]["value"];
+        let value = account_info(&client, &programdata_pubkey.to_string(), false)
+            .await
+            .context("fetch ProgramData")?;
         let data_base64 = value["data"][0]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("No data in ProgramData response"))?;
@@ -109,10 +102,16 @@ async fn fetch_account_contents(rpc_url: &str, account: &str) -> Result<AccountF
     if executable {
         let elf_slice = slice_from_elf_header(&decoded_data)
             .ok_or_else(|| anyhow::anyhow!("Missing ELF header"))?;
-        Ok(AccountFetch { data: elf_slice.to_vec(), executable })
+        Ok(AccountFetch {
+            data: elf_slice.to_vec(),
+            executable,
+        })
     } else {
         report_anchor_discriminator(&decoded_data);
-        Ok(AccountFetch { data: decoded_data, executable })
+        Ok(AccountFetch {
+            data: decoded_data,
+            executable,
+        })
     }
 }
 
@@ -120,11 +119,19 @@ async fn fetch_account_contents(rpc_url: &str, account: &str) -> Result<AccountF
 ///
 /// * Executable account -> `fetched_program.so`
 /// * Non‑executable account -> `fetched_account.bin`
-pub async fn fetch_to<P: AsRef<Path>>(out_dir: P, rpc_url: Option<String>, account: &str) -> Result<()> {
+pub async fn fetch_to<P: AsRef<Path>>(
+    out_dir: P,
+    rpc_url: Option<String>,
+    account: &str,
+) -> Result<()> {
     let rpc_url = rpc_url.unwrap_or_else(|| MAINNET_RPC.to_string());
     let fetched = fetch_account_contents(&rpc_url, account).await?;
 
-    let filename = if fetched.executable { "fetched_program.so" } else { "fetched_account.bin" };
+    let filename = if fetched.executable {
+        "fetched_program.so"
+    } else {
+        "fetched_account.bin"
+    };
     fs::write(out_dir.as_ref().join(filename), fetched.data)?;
     Ok(())
 }
@@ -160,7 +167,11 @@ pub async fn fetch_to<P: AsRef<Path>>(out_dir: P, rpc_url: Option<String>, accou
 /// # Requirements
 ///
 /// This function is asynchronous and should be `.await`ed within an async context.
-pub async fn fetch_bytecode_to<P: AsRef<Path>>(out_dir: P, rpc_url: Option<String>, program_id: &str) -> Result<()> {
+pub async fn fetch_bytecode_to<P: AsRef<Path>>(
+    out_dir: P,
+    rpc_url: Option<String>,
+    program_id: &str,
+) -> Result<()> {
     fetch_to(out_dir, rpc_url, program_id).await
 }
 
@@ -170,7 +181,7 @@ mod tests {
 
     const TEST_EXECUTABLE_PROG: &str = "srmqPvymJeFKQ4zGQed1GFppgkRHL9kaELCbyksJtPX"; // Serum DEX v3 (immutable)
     const TEST_UPGRADEABLE_PROG: &str = "4MangoMjqJ2firMokCjjGgoK8d4MXcrgL7XJaL3w6fVg"; // Mango v4 (upgradeable)
-    const TEST_SYSVAR_RENT: &str = "SysvarRent111111111111111111111111111111111";   // Non‑executable Sysvar
+    const TEST_SYSVAR_RENT: &str = "SysvarRent111111111111111111111111111111111"; // Non‑executable Sysvar
     const TEST_INVALID_PUBKEY: &str = "InvalidPubkey1111111111111111111111111111111111"; // Invalid length (47 chars)
     const TEST_MARINADE_STATE_ACCOUNT: &str = "8szGkuLTAux9XMgZ2vtY39jVSowEcpBfFfD8hXSEqdGC"; // Known AccountInfo name (https://github.com/marinade-finance/liquid-staking-program/blob/main/programs/marinade-finance/src/state/mod.rs)
 
@@ -199,7 +210,10 @@ mod tests {
             .await
             .expect("Fetch upgradeable program");
         assert!(res.executable, "Account must be executable");
-        assert!(res.data.starts_with(b"\x7FELF"), "Missing ELF header after resolution");
+        assert!(
+            res.data.starts_with(b"\x7FELF"),
+            "Missing ELF header after resolution"
+        );
     }
 
     /// Validate behaviour on a standard Sysvar (non‑executable). Expected size is 17 bytes
@@ -250,14 +264,18 @@ mod tests {
         let res = fetch_account_contents(MAINNET_RPC, TEST_MARINADE_STATE_ACCOUNT)
             .await
             .expect("Fetch marinade state account");
-        assert!(!res.executable, "Marinade state account should not be executable");
+        assert!(
+            !res.executable,
+            "Marinade state account should not be executable"
+        );
         assert!(
             !res.data.starts_with(b"\x7FELF"),
             "Marinade state account data should not start with ELF header"
         );
 
-        assert_eq!(hex::encode(wanted_discriminator), hex::encode(report_anchor_discriminator(res.data.as_slice())));
+        assert_eq!(
+            hex::encode(wanted_discriminator),
+            hex::encode(report_anchor_discriminator(res.data.as_slice()))
+        );
     }
-
 }
-

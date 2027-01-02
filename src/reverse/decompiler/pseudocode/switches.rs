@@ -109,7 +109,7 @@ impl Context<'_> {
                 last.pc,
                 annotation.confidence
             );
-            cases.push((header, self.edge(pc, *taken)));
+            cases.push((last.pc, header, self.edge(pc, *taken)));
             previous = Some((pc, *fallthrough));
         }
         if cases.len() < 3 {

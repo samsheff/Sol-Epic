@@ -48,12 +48,12 @@ use super::{
     low_ir::{BinaryOperator, Expression, LowOperation, LowProgram, Register},
     semantic::{ArithmeticOperator, SemanticExpression, SemanticOperation, SemanticStatement},
 };
+use solana_address::Address as Pubkey;
 use solana_sbpf::{
     assembler::assemble,
     program::{BuiltinProgram, SBPFVersion},
     vm::Config,
 };
-use solana_sdk::pubkey::Pubkey;
 use std::sync::Arc;
 
 fn executable(source: &str, version: SBPFVersion) -> Executable<TestContextObject> {

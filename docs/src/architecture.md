@@ -1,13 +1,13 @@
 # Architecture
 
-sol-azy is a modular static analysis toolkit designed to work on Solana programs compiled to eBPF.  
+sol-azy analyzes source code and executes compiled Solana sBPF programs.
 It is capable of disassembling, analyzing control flow, decoding embedded `.rodata` strings, and performing pattern-based syntactic analysis through rule-based AST matching.
 
 ---
 
 ## High-Level Design
 
-sol-azy is structured around **three main engines**, supported by **auxiliary modules**:
+The CLI shares its decompiler between static analysis, transaction simulation and live debugging.
 
 ### Core Engines
 
@@ -22,6 +22,11 @@ sol-azy is structured around **three main engines**, supported by **auxiliary mo
 3. **Build Engine**
    Detects the project type (`Anchor`, `SBF`) and compiles the bytecode accordingly.
    → Triggered via the `build` CLI command.
+
+4. **Simulation engine**
+   Captures the accounts for a transaction, executes them in an isolated
+   Solana runtime and maps observed instruction slots to the decompiler.
+   The `simulate`, `debug` and `rpc` commands share this pipeline.
 
 ### Supporting Modules
 
@@ -67,7 +72,7 @@ Used in source-level static analysis.
 - Applies Starlark-based rules to nodes and attributes
 - Aggregates findings into a `SastState`
 
-→ See [SAST Overview](reverse/sast.md)
+→ See [SAST Overview](static_analysis.md)
 
 ---
 
@@ -80,7 +85,7 @@ Embeds a Starlark interpreter to run user-defined rules against Rust ASTs.
 - Invokes `syn_ast_rule(...)` with context
 - Collects `matches` and metadata as JSON
 
-→ See [Writing Rules](../rules/README.md)
+→ See [Writing Rules](rules/format.md)
 
 ---
 
@@ -132,6 +137,30 @@ This feature is useful for audits where source code is unavailable or unverifiab
 
 → See [Fetcher](cli/fetcher.md)
 
+### 8. `simulation/`
+
+[Simulation and debugging](cli/simulate.md) reuse one execution path for
+both command-line callers and JSON-RPC clients.
+
+1. `wire` decodes the transaction and validates the options. `fork` resolves
+   account dependencies and records a consistent bank for offline replay.
+2. `runtime` initializes LiteSVM, installs the captured features and bank
+   accounts, and simulates the transaction. `inspect` reads Agave's runtime
+   instruction contexts, register traces and relocated program images.
+3. `reverse/decompiler/execution` maps each PC to the static analysis.
+   `programs` checks the executed image before accepting the mapping.
+4. `trace` interleaves child invocations at observed CPI syscalls. `steps`
+   describes instruction effects. `input` maps memory reads to the loader ABI
+   and tracks direct branch inputs. `diagnosis` separates observed errors,
+   program messages and inferred sites. `balances` describes final and
+   discarded changes.
+5. The interactive `debugger` controls the suspended interpreter through its
+   loopback GDB stub. `server` exposes only the read-only JSON-RPC methods.
+   The optional validator comparison is limited to direct CLI requests.
+6. `display`, `viewer` and the JSON exporters all use the same trace.
+   The offline HTML viewer only embeds the selected page and nearby
+   pseudocode after checking the listing's hash.
+
 ## Output Flow
 
 ```
@@ -171,6 +200,7 @@ This feature is useful for audits where source code is unavailable or unverifiab
 ## External Dependencies
 
 - [`sbpf-solana (anza-xyz)`](https://github.com/anza-xyz/sbpf-solana): Disassembly / Analysis core
+- [LiteSVM](https://github.com/LiteSVM/litesvm) and [Agave](https://github.com/anza-xyz/agave) for execution and VM inspection
 - [`syn`](https://docs.rs/syn): Source AST parsing
 - [`starlark-rust`](https://github.com/facebook/starlark-rust): Rule evaluation engine
 

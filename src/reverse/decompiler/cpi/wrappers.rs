@@ -18,7 +18,7 @@ use crate::reverse::decompiler::{
         dominates, forwards_unchanged, instructions, last_store, preceding, stack, unique_spill,
     },
 };
-use solana_sdk::pubkey::Pubkey;
+use solana_address::Address as Pubkey;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone)]

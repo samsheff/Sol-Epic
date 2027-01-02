@@ -1,7 +1,7 @@
 # Introduction
 
 **sol-azy** is a modular, CLI-based toolchain designed for working with Solana programs.  
-It combines **static analysis**, **reverse engineering**, and **project building** features in one streamlined developer and auditor experience.
+It combines static analysis, decompilation, project builds and live transaction debugging.
 
 ---
 
@@ -29,6 +29,11 @@ sol-azy provides tools for:
   - Exports Control Flow Graphs in `.dot` format
   - Tracks and formats immediate data from RODATA
   - Annotations simplified with Rust-like pseudocode
+
+- [**Simulation and debugging**](cli/simulate.md)
+  - Runs deployed bytecode against a single-slot capture of the accounts used by a transaction
+  - Shows instruction results, CPI failures and the executed path in pseudocode
+  - Serves a read-only JSON-RPC endpoint for local clients
 
 - **Dotting**:
   - Lets you manually reinsert functions into reduced CFGs from the full `.dot` graph

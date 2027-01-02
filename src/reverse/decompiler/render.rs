@@ -409,7 +409,7 @@ fn render_annotation(output: &mut String, annotation: &SemanticAnnotation) {
     }
 }
 
-fn render_statement(output: &mut String, statement: &SemanticStatement, version: &str) {
+pub(super) fn render_statement(output: &mut String, statement: &SemanticStatement, version: &str) {
     let indent = format!("        [{:>5}] ", statement.pc);
     let result = format!("call_result_{}", statement.pc);
     match &statement.operation {

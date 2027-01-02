@@ -8,6 +8,7 @@ sol-azy provides a command-line interface (CLI) for interacting with Solana prog
 - Reversing compiled bytecode
 - Decompiling sBPF into semantic IR and C-like pseudocode
 - Browsing handlers, searching pseudocode and exporting call graphs
+- Simulating transactions and stepping through deployed programs on live or recorded forks
 - Modifying CFG .dot files
 - Fetching deployed bytecode
 - (Future) Fuzzing and testing support
@@ -89,6 +90,22 @@ cargo run --release -- explore ./out --search sol_invoke --dot > invokes.dot
 
 ---
 
+### [`simulate`, `debug` and `rpc`](cli/simulate.md)
+
+Run a transaction against deployed bytecode, follow its trace in pseudocode,
+or pause the interpreter at a branch. Serve the same bank to JSON-RPC clients.
+
+```sh
+app=./target/release/sol-azy
+"$app" simulate --rpc-url https://api.mainnet-beta.solana.com \
+  --transaction-file test_cases/mainnet_simulation/route-v1.tx \
+  --replace-recent-blockhash --html --out-dir target/route
+"$app" debug --snapshot target/route/snapshot.json
+"$app" rpc --snapshot target/route/snapshot.json
+```
+
+---
+
 ### [`dotting`](reverse/dotting.md)
 
 Allows you to edit a reduced control flow graph (`.dot`) by selectively re-inserting functions from the full graph.
@@ -143,6 +160,7 @@ To get started with sol-azy:
 4. [Reverse engineer the bytecode](cli/reverse.md)
 5. [Decompile a program](cli/decompile.md)
 6. [Explore handlers and call paths](cli/explore.md)
+7. [Run a transaction and explain its result](cli/simulate.md)
 
 ---
 

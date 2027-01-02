@@ -11,7 +11,7 @@ use super::{
     trace::preceding,
 };
 use serde::{Deserialize, Serialize};
-use solana_sdk::pubkey::Pubkey;
+use solana_address::Address as Pubkey;
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
