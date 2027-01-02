@@ -1,0 +1,625 @@
+<!DOCTYPE HTML>
+<html lang="en" class="sidebar-visible no-js light">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Simulate, Debug and RPC - docs</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff" />
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+    </head>
+    <body>
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "navy" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('no-js')
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add('js');
+        </script>
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var html = document.querySelector('html');
+            var sidebar = null;
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded "><a href="../introduction.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="../installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="../cli_usage.html"><strong aria-hidden="true">3.</strong> CLI Usage</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../cli/build.html"><strong aria-hidden="true">3.1.</strong> Build</a></li><li class="chapter-item expanded "><a href="../cli/recap.html"><strong aria-hidden="true">3.2.</strong> Recap</a></li><li class="chapter-item expanded "><a href="../cli/sast.html"><strong aria-hidden="true">3.3.</strong> SAST</a></li><li class="chapter-item expanded "><a href="../cli/fetcher.html"><strong aria-hidden="true">3.4.</strong> Fetcher</a></li><li class="chapter-item expanded "><a href="../cli/reverse.html"><strong aria-hidden="true">3.5.</strong> Reverse</a></li><li class="chapter-item expanded "><a href="../cli/decompile.html"><strong aria-hidden="true">3.6.</strong> Decompile</a></li><li class="chapter-item expanded "><a href="../cli/explore.html"><strong aria-hidden="true">3.7.</strong> Explore</a></li><li class="chapter-item expanded "><a href="../cli/simulate.html" class="active"><strong aria-hidden="true">3.8.</strong> Simulate, Debug and RPC</a></li><li class="chapter-item expanded "><a href="../cli/ast_utils.html"><strong aria-hidden="true">3.9.</strong> Ast utils</a></li></ol></li><li class="chapter-item expanded "><a href="../recap_module.html"><strong aria-hidden="true">4.</strong> Recap</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../recap/columns.html"><strong aria-hidden="true">4.1.</strong> Columns</a></li><li class="chapter-item expanded "><a href="../recap/constraints.html"><strong aria-hidden="true">4.2.</strong> Constraints</a></li><li class="chapter-item expanded "><a href="../recap/tips_and_example.html"><strong aria-hidden="true">4.3.</strong> Tips & Example</a></li></ol></li><li class="chapter-item expanded "><a href="../static_analysis.html"><strong aria-hidden="true">5.</strong> Static Analysis</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../rules/format.html"><strong aria-hidden="true">5.1.</strong> Rule Format</a></li><li class="chapter-item expanded "><a href="../rules/templates.html"><strong aria-hidden="true">5.2.</strong> Writing Templates</a></li><li class="chapter-item expanded "><a href="../rules/example.html"><strong aria-hidden="true">5.3.</strong> Detection Example</a></li><li class="chapter-item expanded "><a href="../rules/starlark_libs.html"><strong aria-hidden="true">5.4.</strong> Starlark references</a></li></ol></li><li class="chapter-item expanded "><a href="../reverse.html"><strong aria-hidden="true">6.</strong> Reverse Engineering</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../reverse/overview.html"><strong aria-hidden="true">6.1.</strong> Overview</a></li><li class="chapter-item expanded "><a href="../reverse/disassembly.html"><strong aria-hidden="true">6.2.</strong> Disassembly</a></li><li class="chapter-item expanded "><a href="../reverse/immediates.html"><strong aria-hidden="true">6.3.</strong> Immediate Tracking</a></li><li class="chapter-item expanded "><a href="../reverse/cfg.html"><strong aria-hidden="true">6.4.</strong> Control Flow Graph (CFG)</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../reverse/reduced_cfg.html"><strong aria-hidden="true">6.4.1.</strong> Reduced / Entry-only CFG</a></li><li class="chapter-item expanded "><a href="../reverse/dotting.html"><strong aria-hidden="true">6.4.2.</strong> Manual CFG Editing (Dotting)</a></li></ol></li></ol></li><li class="chapter-item expanded "><a href="../architecture.html"><strong aria-hidden="true">7.</strong> Architecture</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../architecture/app_state.html"><strong aria-hidden="true">7.1.</strong> App State</a></li><li class="chapter-item expanded "><a href="../architecture/sast_engine.html"><strong aria-hidden="true">7.2.</strong> SAST Engine</a></li></ol></li><li class="chapter-item expanded "><a href="../future.html"><strong aria-hidden="true">8.</strong> Evolution of the tool</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky bordered">
+                    <div class="left-buttons">
+                        <button id="sidebar-toggle" class="icon-button" type="button" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </button>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="simulate-debug-and-serve-a-solana-fork"><a class="header" href="#simulate-debug-and-serve-a-solana-fork">Simulate, debug and serve a Solana fork</a></h1>
+<p>Use <code>simulate</code> to explain a transaction, <code>debug</code> to pause the live sBPF
+interpreter, and <code>rpc</code> to give other tools a read-only Solana endpoint.
+All three load deployed bytecode and account contents. A closed-source
+program needs no local build, IDL, source tree or symbol server.</p>
+<p>Each execution starts with a fresh VM. A transaction can change state across
+its own instructions and CPIs. The next request starts from the selected
+bank again. Nothing signs, submits or persists an on-chain transaction.</p>
+<h2 id="start-with-a-real-swap"><a class="header" href="#start-with-a-real-swap">Start with a real swap</a></h2>
+<p>From the repository root, use the unsigned v1 Jupiter route in the test
+fixtures. It exercises token account creation and a PumpSwap swap on a
+compatible mainnet bank. As the pool, balances and program versions change,
+the same input may fail. A failure still gives you an execution trace.</p>
+<pre><code class="language-sh">cargo build --release --locked
+app=./target/release/sol-azy
+rpc=https://api.mainnet-beta.solana.com
+route=test_cases/mainnet_simulation/route-v1.tx
+
+&quot;$app&quot; simulate --rpc-url &quot;$rpc&quot; --transaction-file &quot;$route&quot; \
+  --replace-recent-blockhash --html --out-dir target/route
+</code></pre>
+<p>Read the status, slot, compute and fee first. Follow the indented invocations.
+Each <code>ix</code> is the zero-based transaction instruction. Each <code>f</code> is a runtime
+invocation ID. A nested <code>from PC</code> is the CPI syscall in its caller. Costs
+reported by programs can include nested calls, so use <code>unitsConsumed</code> for
+the transaction total. Account changes describe the simulated end state.</p>
+<p>Freeze the bank once and inspect it offline as many times as needed.</p>
+<pre><code class="language-sh">bank=target/route/snapshot.json
+jupiter=JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4
+&quot;$app&quot; simulate --snapshot &quot;$bank&quot; --level calls
+&quot;$app&quot; simulate --snapshot &quot;$bank&quot; --level full --program-id &quot;$jupiter&quot; \
+  --instruction-index 5 --tail --max-steps 12 --json &gt; target/jupiter-tail.json
+&quot;$app&quot; explore &quot;target/route/$jupiter&quot; --dispatcher
+&quot;$app&quot; debug --snapshot &quot;$bank&quot;
+</code></pre>
+<p>The Jupiter examples assume the route reached that program. <code>explore</code> also accepts
+<code>--function PC --code</code>, where PC is a function's start. See <a href="explore.html">Explore</a>.</p>
+<h2 id="follow-the-path-in-the-browser"><a class="header" href="#follow-the-path-in-the-browser">Follow the path in the browser</a></h2>
+<p>Open <code>target/route/trace.html</code> directly in a local browser. The file contains
+the report and the nearby lines from each mapped listing. It works offline.</p>
+<ol>
+<li>Select an invocation on the left to inspect its instruction, accounts and
+caller. A failure opens at the last recorded stop when it is on the page.</li>
+<li>Use the arrow keys, slider or <strong>Step</strong> field to move through execution.
+Filter by frame or event type. Switch <strong>Step</strong> to <strong>PC</strong> or <strong>C line</strong>
+and press Enter to jump to the next matching visit in this invocation.
+The search wraps at the end of the page. <strong>Same PC</strong> moves between
+visits to a loop or repeated condition. The highlighted line shows
+the decompiler's interpretation of that instruction.</li>
+<li>At a branch, compare the operands and observed destination. A <strong>Load</strong>
+link goes to the instruction that supplied an operand when it is on the
+page. Use <code>--level full</code> for individual loads, stores and register changes.</li>
+<li>Check <strong>Changes</strong> for the final and discarded account changes. <strong>Logs</strong>
+shows the runtime output. To pause the interpreter at the selected event,
+use the displayed <code>debug --break-step</code> command from the capture directory
+with <code>sol-azy</code> on your PATH.</li>
+</ol>
+<p>The HTML contains the selected trace page. The lower edge of the slider
+shows its offset and any next page. Generate another page from the snapshot
+with <code>--offset N --html --out-dir target/next</code>, keeping the same filters
+and level. With an unfiltered full trace, the offset equals the global step.
+For path traces and filtered views, the offset counts matching events.</p>
+<h2 id="choose-the-transaction-and-bank"><a class="header" href="#choose-the-transaction-and-bank">Choose the transaction and bank</a></h2>
+<p>Supply exactly one bank, either <code>--rpc-url URL</code> or <code>--snapshot FILE</code>.
+Live reads default to <code>--commitment finalized</code>. Use <code>confirmed</code> or
+<code>processed</code> for more recent state with weaker finality. <code>--min-context-slot N</code>
+sets a lower bound. It cannot select a specific historical slot.</p>
+<div class="table-wrapper"><table><thead><tr><th>Input</th><th>When to use it</th></tr></thead><tbody>
+<tr><td><code>--transaction BASE64</code></td><td>You already have an encoded serialized transaction.</td></tr>
+<tr><td><code>--transaction-file FILE</code></td><td>Read the encoded text from disk. Use <code>-</code> for standard input with <code>simulate</code>.</td></tr>
+<tr><td><code>--signature SIGNATURE</code></td><td>Fetch a public transaction using <code>getTransaction</code> at confirmed or finalized commitment.</td></tr>
+<tr><td>No input with <code>--snapshot</code></td><td>Replay the saved transaction, signature and blockhash policy, and requested accounts.</td></tr>
+</tbody></table>
+</div>
+<p>The wire format includes signature slots even when the signatures are zero.
+A message alone, an instruction payload or a JSON transaction object will
+fail decoding. CLI input defaults to base64. Pass <code>--encoding base58</code> for
+base58 text. The SDK wire size limits are 1,232 bytes for legacy and v0 and
+4,096 bytes for v1. V1 also requires the feature to be active at the bank
+and uses its own budget fields. Omitted v1 limits can be zero.</p>
+<ul>
+<li>Use <code>--replace-recent-blockhash</code> for an expired or cleared blockhash. The
+original transaction stays in the snapshot. <code>value.replacementBlockhash</code>
+contains the hash and last valid block height used for the simulation.</li>
+<li>Signatures are unchecked by default. Use <code>--sig-verify</code> to validate the
+original signed message locally. Changing its blockhash would invalidate
+the signatures, so the two flags are mutually exclusive. Keep the original
+hash to test a durable nonce.</li>
+<li>Repeat <code>--account ADDRESS</code> for post-simulation base64 account data. A failed
+simulation returns null entries. <code>trace.accountChanges</code> still reports fee
+deductions and any durable nonce advance after rollback.</li>
+<li>A different transaction can reuse a snapshot if every dependency and
+requested output account is present, including explicit nulls for keys that
+did not exist. A missing key is an error. Use a new live capture to add it.</li>
+</ul>
+<pre><code class="language-sh">&quot;$app&quot; simulate --rpc-url &quot;$rpc&quot; --signature &quot;$signature&quot; \
+  --replace-recent-blockhash --level calls --out-dir target/replay
+</code></pre>
+<p><strong>A public signature locates the original transaction bytes.</strong> The simulator
+runs them against current state. Compare <code>trace.originalTransactionSlot</code> with
+<code>context.slot</code>. Saved snapshots preserve both slots when you replay the
+recorded transaction. A new bank can have different balances, blockhashes, account
+owners and deployed code. Reconstructing the historical state immediately
+before a landed transaction requires a separate ledger replay service.</p>
+<h2 id="diagnose-a-failure"><a class="header" href="#diagnose-a-failure">Diagnose a failure</a></h2>
+<p>Generate a few unsigned inputs locally with Python 3.9 or newer. This mode
+of the script only writes files. The next command reads a mainnet fork.</p>
+<pre><code class="language-sh">python3 scripts/check_simulation.py --fixtures-only --out-dir target/inputs
+&quot;$app&quot; simulate --rpc-url &quot;$rpc&quot; --transaction-file target/inputs/duplicate.tx \
+  --replace-recent-blockhash --html --level full --out-dir target/failed
+&quot;$app&quot; debug --snapshot target/failed/snapshot.json --break-on-error
+</code></pre>
+<p>In a check at finalized slot 488729015 the first ledger creation succeeded.
+Instruction 2 tried to create the same ledger again. The runtime reported
+custom error <code>0x0</code>. The CPI stack identified the System Program as the
+origin and its error table resolved that code to <code>AccountAlreadyInUse</code>.
+Jupiter's call site was PC 80609, global step 7876. The next instruction
+never executed. <code>failure.earlierCreation</code> links to the earlier successful
+System call for that address, including the caller at step 7624. The token
+account and ledger creations moved 1,207,675 lamports before rollback.
+Only the 10,000 lamport fee remained in the final account changes.</p>
+<p>In the HTML report, use <strong>Show earlier creation</strong> to inspect the successful
+call, then <strong>Show stop</strong> to return to the failure. To inspect the caller
+live, substitute the <code>earlierCreation.callerStep</code> from your own capture.</p>
+<pre><code class="language-sh">&quot;$app&quot; debug --snapshot target/failed/snapshot.json --break-step 7624
+</code></pre>
+<p>To inspect a failure <strong>before</strong> any CPI, replace <code>duplicate.tx</code> with
+<code>empty.tx</code>. In the same capture, Jupiter compared the instruction length
+against 7 at PC 80678. A value of 0 took the jump to PC 81982. The program
+eventually invoked <code>sol_panic_</code> at PC 115792. The log supplied a source
+location of <code>programs/jupiter/src/lib.rs:128:41</code>. The comparison explains
+the short-input path. The last PC alone only identifies the panic.</p>
+<p>The original result is in <code>value.err</code>. Use <code>value.trace.failure</code> for the
+stage, instruction, invocation stack, relevant log lines, last location,
+active internal calls and observed decisions when available. System and
+SPL error names are scoped to the failing program. Program-provided Anchor
+messages and inferred sites have separate fields. A program can log any
+text. Treat recognizer predictions and logs as evidence to check.
+Missing inputs, stale hashes, signature failures and account loading
+errors can occur before the first VM instruction. Such failures have no PC.</p>
+<h2 id="step-through-running-code"><a class="header" href="#step-through-running-code">Step through running code</a></h2>
+<p><code>debug</code> stops before the first sBPF instruction. It displays the program,
+depth, current PC, remaining compute units, assembly, semantic statement
+and any corresponding line of <code>pseudocode.c</code>. At a branch, it also shows
+the live operands and both successors. Type the commands below at the
+<code>(sol-azy)</code> prompt. Addresses and PCs accept decimal and hexadecimal.</p>
+<div class="table-wrapper"><table><thead><tr><th>Command</th><th>Action</th></tr></thead><tbody>
+<tr><td><code>s</code>, <code>step</code> or Enter</td><td>Execute one instruction. A CPI to an sBPF program can stop inside the callee.</td></tr>
+<tr><td><code>n</code>, <code>next</code></td><td>Step over an internal call or CPI. Breakpoints still apply.</td></tr>
+<tr><td><code>c</code>, <code>continue</code></td><td>Run to the next breakpoint or completion.</td></tr>
+<tr><td><code>u 80678</code></td><td>Run to PC 80678 within this invocation.</td></tr>
+<tr><td><code>b 80678</code>, <code>b @107</code></td><td>Break at a PC or a mapped one-based pseudocode line in the current program.</td></tr>
+<tr><td><code>b PROGRAM:PC</code>, <code>b PROGRAM:entry</code></td><td>Break in a different program by base58 address.</td></tr>
+<tr><td><code>handlers [FILTER]</code>, <code>b NAME</code></td><td>List inferred handlers and set a breakpoint at the matched handler block.</td></tr>
+<tr><td><code>bt</code></td><td>Display the active sBPF program stack.</td></tr>
+<tr><td><code>breaks</code>, <code>d 80678</code></td><td>List breakpoints or delete one using its original form.</td></tr>
+<tr><td><code>where</code>, <code>list [PC]</code></td><td>Show the current location or nearby assembly and pseudocode.</td></tr>
+<tr><td><code>regs</code></td><td>Print r0 through r10, the PC and remaining compute units.</td></tr>
+<tr><td><code>input [OFFSET [LEN]]</code></td><td>Read the active invocation's instruction bytes.</td></tr>
+<tr><td><code>accounts</code></td><td>List the active invocation's accounts, duplicates, privileges, lamports and current lengths.</td></tr>
+<tr><td><code>account N [OFFSET [LEN]]</code></td><td>Inspect the owner and data of local account N, counting from zero in <code>accounts</code>.</td></tr>
+<tr><td><code>x r1 16</code>, <code>x r10-32 32</code></td><td>Read 1–256 bytes from a VM address or register plus an offset.</td></tr>
+<tr><td><code>help</code>, <code>q</code></td><td>Show help or finish execution without further prompts. EOF also finishes.</td></tr>
+</tbody></table>
+</div>
+<p><code>input</code> and <code>account</code> use the live VM's memory and read up to 256 bytes at a
+time. The interpreter may already have changed these bytes. If the program
+increases an account's length, <code>account</code> limits reads to the original
+allocation. The debugger checks the input layout at invocation entry.
+An unavailable mapping leaves raw register and memory commands available.</p>
+<p>For an exact occurrence, choose <code>--break-step N</code> with a global step number
+from the same bank and transaction. <code>--break-on-error</code> selects the failing
+invocation's last observed sBPF instruction. A native CPI failure stops at
+the caller's invoke syscall. Both modes run the transaction once locally
+to locate the event and again on the same bank to pause <strong>before</strong> it.
+The debugger checks the invocation, visit count and full register file.
+The preliminary run does not write to the bank. Successes and failures
+without an sBPF stop still produce a report with <code>--break-on-error</code>.</p>
+<p>To skip earlier invocations, give <code>debug</code> a program ID with <code>--break-at</code>.
+You can append a PC, a mapped line or a recognized handler name. An
+unreached breakpoint prints a notice and still returns the simulation.</p>
+<pre><code class="language-sh">swap=pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA
+&quot;$app&quot; debug --snapshot &quot;$bank&quot; --break-at &quot;$swap&quot;
+&quot;$app&quot; debug --snapshot &quot;$bank&quot; --break-at &quot;$swap:buy_exact_quote_in_v2&quot;
+</code></pre>
+<p>To follow a CPI, find its <code>callerPc</code> and the parent program ID in an
+earlier trace from the <strong>same snapshot</strong>. For the verified swap this was
+<code>b JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4:174473</code>, then <code>c</code> and <code>s</code>.
+That entered PumpSwap. PCs may change with each deployment.</p>
+<p>Use a file for the transaction when debugging so stdin is free for commands.
+Prompts and interpreter messages go to stderr. <code>debug --json</code> writes only the
+final result to stdout. The debugger uses Agave's temporary loopback GDB
+stub. Use it on a trusted host. Only the CLI enables the stub. Read only
+mapped addresses. The upstream stub can leave unmapped bytes unfilled
+without reporting a fault. Native
+builtins appear as frames and logs without sBPF registers or stops.</p>
+<h2 id="choose-how-much-detail-to-collect"><a class="header" href="#choose-how-much-detail-to-collect">Choose how much detail to collect</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Level</th><th>What the trace adds</th></tr></thead><tbody>
+<tr><td><code>summary</code></td><td>Effective limits, rollback, account changes, warnings and failure evidence. Lowest overhead.</td></tr>
+<tr><td><code>calls</code></td><td>Transaction account keys, invocation IDs, accounts and privileges, instruction bytes, log ranges and final PCs.</td></tr>
+<tr><td><code>path</code></td><td>Default. Includes program maps, invocation entry and exit, branches, jumps, calls, syscalls and returns.</td></tr>
+<tr><td><code>full</code></td><td>Every observed sBPF instruction with before-registers, changes and decoded memory accesses where available.</td></tr>
+</tbody></table>
+</div>
+<p>Filters affect the displayed events only. <code>--program-id ADDRESS</code> selects
+invocations of that program at any depth. <code>--instruction-index N</code> includes
+CPIs under that top-level instruction. <code>--frame N</code> restricts the selection
+to one invocation by its frame ID, excluding children. <code>--pc N</code> shows all
+visits to a decimal PC, including individual loads and stores at path
+level. Scope a PC with a program or frame because different images can use
+the same PC. Filters combine, and <code>trace.filters</code> records them when supplied.
+The machine always runs the whole
+transaction up to completion or its first error. The frame tree and coverage
+describe the entire execution.</p>
+<p>For example, the duplicate-ledger run reached the same Jupiter syscall
+twice. Use the first command to compare the calls. The second selects only
+the failing invocation in that capture.</p>
+<pre><code class="language-sh">&quot;$app&quot; simulate --snapshot target/failed/snapshot.json --program-id &quot;$jupiter&quot; --pc 80609
+&quot;$app&quot; simulate --snapshot target/failed/snapshot.json --frame 2 --pc 80609 --level full --json
+</code></pre>
+<p><code>--max-steps N</code> controls page size, from 1 to 20,000. The default is 80
+events in the terminal, 2,000 for JSON or RPC and 20,000 with <code>--html</code>.
+Use <code>--tail</code> to show
+the last page before a failure or <code>--offset N</code> to skip N matching events.
+Use the same snapshot, filters and level for successive pages. A different
+live request may see a different slot.</p>
+<pre><code class="language-sh">&quot;$app&quot; simulate --snapshot target/failed/snapshot.json \
+  --level full --tail --max-steps 10 --export-steps --out-dir target/full
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Output under <code>--out-dir</code></th><th>Contents</th></tr></thead><tbody>
+<tr><td><code>snapshot.json</code></td><td>Versioned fork, original base64 transaction, options, accounts, blockhash, features and stake data.</td></tr>
+<tr><td><code>trace.json</code></td><td>Same report as CLI <code>--json</code>, including the selected page.</td></tr>
+<tr><td><code>trace.html</code></td><td>With <code>--html</code>, a self-contained interactive view of that page, the frame tree, logs and nearby decompiler lines.</td></tr>
+<tr><td><code>validator.json</code></td><td>Independent validator response when <code>--verify-with-rpc</code> is requested.</td></tr>
+<tr><td><code>steps.jsonl</code></td><td>With <code>--export-steps</code>, every matching path or full event in order, including its program, instruction index and location. Paging does not restrict this file.</td></tr>
+<tr><td><code>&lt;PROGRAM&gt;/program.so</code></td><td>Deployed executable bytes used by the VM at path or full level.</td></tr>
+<tr><td><code>&lt;PROGRAM&gt;/pseudocode.c</code> and <code>program.json</code></td><td>Canonical decompiler listing and <a href="explore.html">Explore</a> index for mapped images.</td></tr>
+<tr><td><code>&lt;PROGRAM&gt;/coverage.c</code> and <code>executed.txt</code></td><td>Hit counts by mapped line and by executed instruction. Use the step trace for order.</td></tr>
+</tbody></table>
+</div>
+<p>Use a fresh output directory per capture. Files can include signed transaction
+bytes, account data, program logs and secrets an application put in memory.
+Protect them as you would the input. Full register traces and code listings
+for large programs can take hundreds of megabytes.</p>
+<h3 id="read-the-json-from-code-or-an-llm"><a class="header" href="#read-the-json-from-code-or-an-llm">Read the JSON from code or an LLM</a></h3>
+<p>Start with <code>context.slot</code>, <code>value.err</code>, <code>value.trace.failure</code>,
+<code>value.trace.warnings</code> and <code>value.trace.accountChanges</code>. An RPC response
+wraps this object in <code>result</code>. The following fields describe trace version 1.</p>
+<ul>
+<li><code>accountKeys[i]</code> identifies <code>preBalances[i]</code>, <code>postBalances[i]</code> and token
+balance <code>accountIndex</code>. A <code>lookup</code> names the v0 table and entry.
+<code>accountChanges</code> includes hashes, the first changed bytes and decimal-string
+deltas. Token changes include the raw delta and a decimal-adjusted display
+string for the same mint.</li>
+<li>For failed executions at <code>calls</code>, <code>path</code> or <code>full</code> level, <code>rolledBackChanges</code>
+compares the retained state (<code>before</code>) to the last observed transaction
+state (<code>after</code>). It isolates discarded changes, excluding retained fees
+and nonce advances. Writes undone inside the program or never copied out of
+its VM memory may be invisible here. Use the full memory trace for those.</li>
+<li><code>instructions</code> describes the input message. Only <code>frames</code> records executed
+invocations. Join <code>step.frame</code> to <code>frame.id</code>. IDs are runtime indices and
+can be out of order or have gaps. <code>parent</code> and <code>cpiFrame</code> link callers and
+children. <code>callerPc</code> and <code>callerStep</code> refer to the caller. Each frame has
+exact account indices and privileges, instruction data in hex and an
+optional SDK decoding. <code>instructionLog</code> comes from the program.</li>
+<li><code>step</code> is the global zero-based sBPF execution number. <code>pc</code> is an
+eight-byte instruction slot within a program's relocated text. A wide
+<code>lddw</code> uses two slots and one step. <code>nextPc</code> is the next observation in
+this invocation, so a CPI's child steps may intervene.</li>
+<li><code>programs[programId].sources[String(pc)]</code> resolves a PC on the current
+page. It gives instruction bytes, assembly, the semantic statement and,
+when available, the function start, block, C line and pseudocode. Each
+program includes ELF and pseudocode hashes, loader and deployment details.
+Optimizations can fold several operations into one expression.</li>
+<li><code>branch.left</code> and <code>right</code> are decimal strings with signedness and width
+determined by the instruction. <code>taken</code> describes the observed VM edge.
+The printer can invert a condition, so use <code>pseudocodeCondition</code> for the
+C test. An unavailable or indistinguishable outcome is null.</li>
+<li>A branch's optional <code>leftSource</code> or <code>rightSource</code> links an input operand
+back to its load, including <code>step</code>, <code>pc</code>, byte width, address and value.
+Direct register copies and exact stack or heap spills can preserve this
+link. Arithmetic, overlapping writes and uncertain effects can drop it.
+Missing evidence does not rule out a dependency on an input.</li>
+<li>In a full step, <code>registers[0..10]</code> are hex strings before the instruction.
+<code>changed</code> and load values use the next observation. Store values describe
+attempted writes. A trap can prevent a write. <code>callDepth</code> counts internal
+calls within a frame. <code>frame.depth</code> counts invocations, starting at 1.</li>
+<li><code>memory.source</code> and branch sources label the VM region. Where the loader
+ABI permits, <code>field</code> and <code>offset</code> identify bytes in the instruction,
+account metadata or data. <code>accountIndex</code> here indexes <code>accountKeys</code>
+across the whole transaction. The debugger prompt uses invocation-local
+account positions. A resize can prevent reconstruction of later account
+boundaries. Check the address in the paused VM if a label is missing.</li>
+<li><code>stepCount</code> counts all observed sBPF instructions. <code>matchingSteps</code> counts
+events at the requested level after filtering. A non-null <code>nextOffset</code>
+is the next page's offset.</li>
+</ul>
+<p>This Python snippet prints observed comparisons alongside the exact
+decompiled lines in the saved page.</p>
+<pre><code class="language-python">import json
+from pathlib import Path
+
+report = json.loads(Path(&quot;target/failed/trace.json&quot;).read_text())
+trace = report[&quot;value&quot;][&quot;trace&quot;]
+frames = {frame[&quot;id&quot;]: frame for frame in trace[&quot;frames&quot;]}
+for event in trace[&quot;steps&quot;]:
+    if &quot;branch&quot; in event:
+        program = frames[event[&quot;frame&quot;]][&quot;programId&quot;]
+        site = trace[&quot;programs&quot;][program][&quot;sources&quot;][str(event[&quot;pc&quot;])]
+        print(program, event[&quot;pc&quot;], site.get(&quot;pseudocode&quot;) or site.get(&quot;statement&quot;),
+              event[&quot;branch&quot;], &quot;next&quot;, event[&quot;nextPc&quot;])
+</code></pre>
+<h2 id="run-a-local-json-rpc-endpoint"><a class="header" href="#run-a-local-json-rpc-endpoint">Run a local JSON-RPC endpoint</a></h2>
+<p>Start one of these commands and use a second shell for the calls.</p>
+<pre><code class="language-sh"># Capture current state separately on every request.
+./target/release/sol-azy rpc --rpc-url https://api.mainnet-beta.solana.com
+
+# Or serve the recorded slot with no upstream connection.
+./target/release/sol-azy rpc --snapshot target/route/snapshot.json --jobs 1
+</code></pre>
+<p>Both examples below use an unsigned transaction with a cleared blockhash.
+The regular method follows the Solana <code>simulateTransaction</code> result shape.
+<code>debugTransaction</code> adds <code>result.value.trace</code>. Passing a <code>trace</code> options object
+to <code>simulateTransaction</code> also enables tracing.</p>
+<pre><code class="language-sh">url=http://127.0.0.1:8899
+tx=$(cat test_cases/mainnet_simulation/route-v1.tx)
+curl -sS &quot;$url&quot; -H 'Content-Type: application/json' --data-binary @- &lt;&lt;JSON
+{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;simulateTransaction&quot;,
+ &quot;params&quot;:[&quot;$tx&quot;,{&quot;encoding&quot;:&quot;base64&quot;,&quot;replaceRecentBlockhash&quot;:true,&quot;innerInstructions&quot;:true}]}
+JSON
+
+curl -sS &quot;$url&quot; -H 'Content-Type: application/json' --data-binary @- &lt;&lt;JSON
+{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:2,&quot;method&quot;:&quot;debugTransaction&quot;,
+ &quot;params&quot;:[&quot;$tx&quot;,{&quot;encoding&quot;:&quot;base64&quot;,&quot;replaceRecentBlockhash&quot;:true,
+ &quot;trace&quot;:{&quot;level&quot;:&quot;path&quot;,&quot;instructionIndex&quot;:5,&quot;tail&quot;:true,&quot;maxSteps&quot;:20}}]}
+JSON
+</code></pre>
+<p>RPC input defaults to base58. Other simulation options include <code>commitment</code>,
+<code>minContextSlot</code>, <code>sigVerify</code>, <code>replaceRecentBlockhash</code>, <code>innerInstructions</code>,
+<code>innerInstructionsEncoding</code> (<code>jsonParsed</code> or <code>json</code>), and <code>accounts</code>
+with <code>addresses</code> and <code>encoding</code> (<code>base64</code>, <code>base64+zstd</code> or <code>jsonParsed</code>).
+Use <code>trace.level</code>, <code>trace.maxSteps</code>, <code>trace.offset</code>, <code>trace.tail</code>,
+<code>trace.programId</code>, <code>trace.instructionIndex</code>, <code>trace.frame</code> and <code>trace.pc</code>
+for the corresponding CLI controls. Errors in the request or fork appear
+as JSON-RPC <code>error</code>.
+A simulated transaction failure is a successful request with non-null
+<code>result.value.err</code>. The CLI also returns success for a completed simulation
+whose transaction failed. Check <code>value.err</code> in scripts.</p>
+<p>Other supported requests help SDK clients prepare and inspect simulations.</p>
+<div class="table-wrapper"><table><thead><tr><th>Methods</th><th>Result</th></tr></thead><tbody>
+<tr><td><code>getHealth</code>, <code>getVersion</code></td><td>Local service availability and runtime version.</td></tr>
+<tr><td><code>getSlot</code>, <code>getLatestBlockhash</code>, <code>getBlockHeight</code></td><td>Current or captured bank metadata.</td></tr>
+<tr><td><code>getFeeForMessage</code></td><td>Fee in lamports for a base64 serialized message, including precompile signature counts and priority fees. This estimate does not validate the blockhash.</td></tr>
+<tr><td><code>getMinimumBalanceForRentExemption</code></td><td>Rent threshold at the bank for a data size in bytes.</td></tr>
+<tr><td><code>getBalance</code>, <code>getAccountInfo</code>, <code>getMultipleAccounts</code></td><td>Pre-execution account reads.</td></tr>
+<tr><td><code>getTokenAccountBalance</code>, <code>getTokenSupply</code></td><td>SPL Token or Token-2022 amount and mint decimals, including support for scaled or interest-bearing UI amounts.</td></tr>
+</tbody></table>
+</div>
+<p>Snapshot reads are limited to captured addresses, including any mint
+needed for a token balance. Each live request can see a newer slot.
+The server rejects <code>sendTransaction</code> and unknown methods. There is no
+general-purpose RPC proxy or remote debugger.</p>
+<p>For repeated queries use one server with <code>--snapshot</code>. The first <code>path</code>
+or <code>full</code> request decompiles each executed sBPF image. The server keeps
+up to eight listings, bounded by 600,000 total text slots. It keys the
+cache by ELF hash and checks the executed text on every use. A program
+upgrade at the same address gets a new listing. Simulated writes never
+enter the cache. Large images can take seconds and more than 1 GiB of RAM
+on the first request. Use <code>calls</code> for quick inspection without decompiling.</p>
+<p>The default bind address is <code>127.0.0.1:8899</code>. Keep the service on a trusted
+network. It has no authentication or TLS. <code>--jobs</code> defaults to 2 and limits
+concurrent simulations and account reads. Reduce it for large images. A
+busy server returns <code>-32005</code>. HTTP request bodies are limited to 256 KiB,
+batches to 16 requests, raw returned account data to 64 MiB and combined
+JSON results to 96 MiB. Use filters, pagination or smaller batches when a
+reply would exceed these bounds.</p>
+<h2 id="check-accuracy-at-a-single-slot"><a class="header" href="#check-accuracy-at-a-single-slot">Check accuracy at a single slot</a></h2>
+<p>Ordinary runs read accounts and metadata. A signature lookup shares that
+signature with the provider. <strong>Only enable <code>--verify-with-rpc</code> if you trust
+the provider with the entire transaction.</strong> This CLI flag opts into an
+independent upstream <code>simulateTransaction</code> call. It is unavailable through
+the local server.</p>
+<pre><code class="language-sh">&quot;$app&quot; simulate --rpc-url &quot;$rpc&quot; --transaction-file &quot;$route&quot; \
+  --replace-recent-blockhash --verify-with-rpc --level calls \
+  --out-dir target/checked --json &gt; target/checked-result.json
+</code></pre>
+<p>The client retries until the reference simulation and final account reads
+share a slot, or returns an error. It compares the entire standard <code>value</code>,
+including fees, logs, inner instructions, token balances and returned data.
+<code>trace.comparison</code> gives the fields checked and a JSON pointer to the first
+difference in each mismatched field. A mismatch produces a report and a
+nonzero exit code. A match covers <strong>that input, set of options and bank</strong>.
+Only the local VM supplies the instruction trace. Public RPC does not return
+a validator register trace.</p>
+<h3 id="how-the-fork-is-captured-and-what-can-differ"><a class="header" href="#how-the-fork-is-captured-and-what-can-differ">How the fork is captured and what can differ</a></h3>
+<ol>
+<li>Resolve static accounts, lookup tables, loaded keys, upgradeable
+ProgramData, token mints, bank sysvars and requested account data. Re-read
+the complete set after discovery. Batches of at most 100 keys must agree
+on one context slot. The client refuses a mixed result. The fork supports
+up to 800 accounts and 96 MiB of decoded account data.</li>
+<li>Validate the Clock, epoch schedule and recent blockhash queue. Derive
+the bank's blockhash and height by counting intervening recorded hashes,
+which handles skipped slots. Read feature activations in the same epoch
+and commitment. When a provider blocks feature scans the client reads
+the runtime's known feature accounts and records a warning.</li>
+<li>Run a fresh LiteSVM 0.18.6 instance using Agave 4.3.2 runtime components.
+Expose the actual VM trace and match the relocated text, entrypoint, ISA
+and address to the static decompiler. If mapping fails or the program
+exceeds 400,000 text slots, the trace falls back to VM instructions and
+reports a warning. C-like code is inferred and cannot recover original
+source, comments or arbitrary private error names.</li>
+</ol>
+<p>A public RPC supplies the account data needed for execution. A full
+validator ledger also contains information outside this snapshot.
+The simulator trusts that provider and cannot reconstruct its global
+signature-status cache, concurrent transactions or an arbitrary past bank.
+<code>getVoteAccounts</code> lacks slot context. When a program needs epoch stake, the
+client brackets this read within the same epoch and flags it in the trace.
+Feature activations and validator versions can move ahead of the local
+runtime. <code>trace.runtime</code> lists the upstream API and local versions, the
+feature scan scope and the number of recognized active features. A scan
+can include retired feature accounts as well as new ones. The difference
+between the counts alone cannot establish a behavioral discrepancy.
+Use the comparison option on representative inputs before relying
+on a result. Public providers may rate-limit large captures. A dedicated
+endpoint can improve consistency and throughput.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../cli/explore.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next" href="../cli/ast_utils.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../cli/explore.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next" href="../cli/ast_utils.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+    </div>
+    </body>
+</html>
